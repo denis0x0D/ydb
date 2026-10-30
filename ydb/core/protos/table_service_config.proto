@@ -655,4 +655,7 @@ message TTableServiceConfig {
     optional bool EnableFallbackOnRowTables = 157 [default = true, (InvalidateCompileCache) = true];
 
     optional bool EnableNarrowWindowAggregateInput = 158 [default = false, (InvalidateCompileCache) = true];
+
+    // Capture and return the new RBO operator plan at the pre-CBO checkpoint.
+    optional bool EnableNewRboPreCboSnapshot = 159 [default = false];
 };
