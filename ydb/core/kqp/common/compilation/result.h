@@ -11,6 +11,18 @@ namespace NKikimr::NKqp {
 
 class TPreparedQueryHolder;
 
+struct TKqpCachedPreCboSnapshot {
+    TString Bytes;
+    TString TableServiceConfig;
+    TString FeatureFlags;
+    TMaybe<TString> ApplicationName;
+
+    size_t ByteSize() const {
+        return sizeof(*this) + Bytes.size() + TableServiceConfig.size() + FeatureFlags.size()
+            + (ApplicationName ? ApplicationName->size() : 0);
+    }
+};
+
 struct TKqpCompileResult {
     using TConstPtr = std::shared_ptr<const TKqpCompileResult>;
 
@@ -59,6 +71,8 @@ struct TKqpCompileResult {
     TMaybe<TString> ReplayMessageUserView;
 
     std::shared_ptr<const TPreparedQueryHolder> PreparedQuery;
+    std::shared_ptr<const TKqpCachedPreCboSnapshot> PreCboSnapshot;
+    bool SqlParsingSkipped = false;
     mutable std::atomic<ui64> UsageFrequency;
     TInstant CompiledAt = TInstant::Now();
     TDuration CompilationDuration;

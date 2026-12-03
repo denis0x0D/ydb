@@ -12,6 +12,7 @@ SRCS(
 
 PEERDIR(
     library/cpp/resource
+    ydb/core/kqp/query_data
     ydb/core/kqp/ut/common
     yql/essentials/public/udf/service/exception_policy
     yql/essentials/sql/pg

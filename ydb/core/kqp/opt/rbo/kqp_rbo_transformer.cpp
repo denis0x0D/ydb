@@ -9,6 +9,7 @@
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/map.h>
 #include <util/generic/string.h>
 #include <util/system/env.h>
 
@@ -27,6 +28,37 @@ using namespace NKikimr::NKqp;
 using namespace NYql::NDq;
 
 namespace {
+
+using TSnapshotSchema = TMap<std::pair<TString, TString>, const TKikimrTableMetadata*>;
+
+TSnapshotSchema CollectSnapshotSchema(const TKikimrTablesData& tables) {
+    TSnapshotSchema schema;
+    for (const auto& [name, table] : tables.GetTables()) {
+        if (table.Metadata && table.DoesExist()) {
+            schema.emplace(name, table.Metadata.Get());
+        }
+    }
+    return schema;
+}
+
+bool MatchesSnapshotSchema(const NKikimrKqpRbo::TPreCboSnapshot& snapshot, const TKikimrTablesData& tables) {
+    const auto schema = CollectSnapshotSchema(tables);
+    if (schema.size() != static_cast<size_t>(snapshot.SchemaDependenciesSize())) {
+        return false;
+    }
+
+    auto current = schema.begin();
+    for (const auto& expected : snapshot.GetSchemaDependencies()) {
+        const auto& [name, table] = *current++;
+        if (name.first != expected.GetCluster() || name.second != expected.GetPath() ||
+            table->PathId != TKikimrPathId(expected.GetOwnerId(), expected.GetTableId()) ||
+            table->SchemaVersion != expected.GetSchemaVersion())
+        {
+            return false;
+        }
+    }
+    return true;
+}
 
 THashMap<TString, THashSet<TString>> TakeNotRequested(
     const THashMap<TString, THashSet<TString>>& columnsByTableName,
@@ -396,6 +428,10 @@ bool TKqpNewRBOTransformer::TryRestoreSnapshot(TExprContext& ctx) {
     NKikimrKqpRbo::TPreCboSnapshot snapshot;
     if (!snapshot.ParseFromString(*KqpCtx.PreCboSnapshot)) {
         YQL_CLOG(NOTICE, CoreDq) << "Ignoring a malformed pre-CBO snapshot";
+        return false;
+    }
+    if (!MatchesSnapshotSchema(snapshot, Tables)) {
+        YQL_CLOG(DEBUG, CoreDq) << "Ignoring a pre-CBO snapshot after a schema change";
         return false;
     }
     // The early stages rewrite reads and predicates, so the restored plan cannot list them again.
@@ -783,6 +819,14 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     std::optional<NKikimrKqpRbo::TPreCboSnapshot> snapshot;
     if (!RestoredFromSnapshot && KqpCtx.Config->GetEnableNewRboPreCboSnapshot()) {
         snapshot.emplace();
+        for (const auto& [name, table] : CollectSnapshotSchema(Tables)) {
+            auto& dependency = *snapshot->AddSchemaDependencies();
+            dependency.SetCluster(name.first);
+            dependency.SetPath(name.second);
+            dependency.SetOwnerId(table->PathId.OwnerId());
+            dependency.SetTableId(table->PathId.TableId());
+            dependency.SetSchemaVersion(table->SchemaVersion);
+        }
         if (IsSuitableToRequestStatistics()) {
             WriteColumnStatisticsRequest(*snapshot->MutableColumnStatistics());
         }
@@ -826,6 +870,8 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     AddPlans(rboCtx.ExecutionJson, rboCtx.ExplainJson);
     if (snapshot) {
         TransformCtx->PreCboSnapshot = snapshot->SerializeAsString();
+    } else if (RestoredFromSnapshot) {
+        TransformCtx->PreCboSnapshot = std::move(KqpCtx.PreCboSnapshot);
     }
     TransformCtx->CacheOutput = std::move(KqpCtx.CacheOutput);
     return TStatus::Ok;

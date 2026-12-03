@@ -346,6 +346,7 @@ private:
         YQL_CLOG(DEBUG, CoreDq) << "Initial KQL query: " << KqpExprToPrettyString(*query, ctx);
 
 
+        OptimizeCtx->PreCboSnapshot = std::move(TransformCtx->InputPreCboSnapshot);
         TransformCtx->Reset();
         BuildQueryCtx->Reset();
         Transformer->Rewind();

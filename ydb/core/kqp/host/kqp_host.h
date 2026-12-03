@@ -53,6 +53,8 @@ public:
         TMaybe<bool> ConcurrentResults;
         bool UsePessimisticLocks = false;
         TCompileTrace::TPtr CompileTrace;
+        // A pre-CBO snapshot captured for this query and compilation context.
+        std::optional<TString> PreCboSnapshot;
 
         TString ToString() const {
             return TStringBuilder() << "TPrepareSettings{"

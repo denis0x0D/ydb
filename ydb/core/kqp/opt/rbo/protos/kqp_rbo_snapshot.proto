@@ -339,7 +339,27 @@ message TColumnStatisticsRequest {
     repeated TTableColumns SimpleColumn = 4;
 }
 
+message TSchemaDependency {
+    optional string Cluster = 1;
+    optional string Path = 2;
+    optional uint64 OwnerId = 3;
+    optional uint64 TableId = 4;
+    optional uint64 SchemaVersion = 5;
+}
+
+message TSqlFrontendSnapshot {
+    // Serialized YQL expression before logical preparation, with source positions.
+    optional bytes QueryExpr = 1;
+    optional bytes TranslationSettings = 2;
+    optional uint32 SqlVersion = 3;
+    optional bool KeepInCache = 4;
+    optional string CommandTagName = 5;
+}
+
 message TPreCboSnapshot {
     repeated TPlanRoot Roots = 1;
     optional TColumnStatisticsRequest ColumnStatistics = 2;
+    // Includes logical tables and views even when early optimization removes their reads.
+    repeated TSchemaDependency SchemaDependencies = 3;
+    optional TSqlFrontendSnapshot SqlFrontend = 4;
 }

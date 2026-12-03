@@ -111,6 +111,7 @@ struct TKqpCompileRequest {
     bool CollectDiagnostics = false;
     bool RecompileByUid = false;
     bool RevalidatePgCompatibility = false;
+    std::shared_ptr<const TKqpCachedPreCboSnapshot> PreCboSnapshot;
 
     ui64 ConfigGeneration = 0;
 
@@ -734,6 +735,13 @@ private:
                 request.UsePessimisticLocks, request.CollectDiagnostics);
             compileRequest.RecompileByUid = true;
             compileRequest.RevalidatePgCompatibility = modeChanged;
+            if (compileSettings.Action == ECompileActorAction::COMPILE && compileResult && !modeChanged &&
+                *compileResult->Query == compileRequest.Query && compileResult->Query->UserSid() == request.UserToken->GetUserSID() &&
+                request.UsePessimisticLocks == compileResult->Query->Settings().UsePessimisticLocks)
+            {
+                compileRequest.PreCboSnapshot = compileResult->PreCboSnapshot;
+                compileRequest.ConfigGeneration = ConfigGeneration;
+            }
 
             EnqueueCompileRequest(std::move(compileRequest), ctx);
             return;
@@ -999,7 +1007,8 @@ private:
         auto compileActor = CreateKqpCompileActor(ctx.SelfID, KqpSettings, TableServiceConfig, PathNormalizer, QueryServiceConfig, ModuleResolverState, Counters,
             request.Uid, request.Query, request.UserToken, request.ClientAddress, FederatedQuerySetup, request.DbCounters, request.GUCSettings, request.ApplicationName, request.UserRequestContext,
             request.CompileServiceSpan.GetTraceId(), request.TempTablesState, request.CompileSettings.Action, request.CollectDiagnostics,
-            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks);
+            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks,
+            request.ConfigGeneration == ConfigGeneration ? request.PreCboSnapshot : nullptr);
         auto compileActorId = ctx.Register(compileActor, TMailboxType::HTSwap,
             AppData(ctx)->UserPoolId);
         request.WaitSpan = request.CompileServiceSpan.CreateChild(
@@ -1162,6 +1171,14 @@ TVector<TKqpQueryCacheSnapshot::TEntry> TKqpQueryCacheSnapshot::GetSnapshot() co
 
 // QueryCache
 
+namespace {
+
+ui64 CachedQueryByteSize(const TKqpCompileResult& result) {
+    return result.PreparedQuery->ByteSize() + (result.PreCboSnapshot ? result.PreCboSnapshot->ByteSize() : 0);
+}
+
+} // namespace
+
 bool TKqpQueryCache::Insert(const TKqpCompileResult::TConstPtr& compileResult) {
     TGuard<TAdaptiveLock> guard(Lock);
 
@@ -1175,10 +1192,10 @@ bool TKqpQueryCache::Insert(const TKqpCompileResult::TConstPtr& compileResult) {
     auto removedItem = List.Insert(item);
 
     Snapshot.Insert(compileResult->Uid, item->Value.CompileResult, ts);
-    IncBytes(item->Value.CompileResult->PreparedQuery->ByteSize());
+    IncBytes(CachedQueryByteSize(*item->Value.CompileResult));
 
     if (removedItem) {
-        DecBytes(removedItem->Value.CompileResult->PreparedQuery->ByteSize());
+        DecBytes(CachedQueryByteSize(*removedItem->Value.CompileResult));
 
         Snapshot.Erase(removedItem->Value.CompileResult->Uid);
         EraseQueryIndex(*removedItem->Value.CompileResult);
@@ -1263,7 +1280,7 @@ bool TKqpQueryCache::EraseByUidImpl(const TString& uid) {
     TItem* item = &const_cast<TItem&>(*it);
     List.Erase(item);
 
-    DecBytes(item->Value.CompileResult->PreparedQuery->ByteSize());
+    DecBytes(CachedQueryByteSize(*item->Value.CompileResult));
     DecBytes(item->Value.ReplayMessage.size());
 
     Y_ABORT_UNLESS(item->Value.CompileResult);
@@ -1291,9 +1308,9 @@ bool TKqpQueryCache::Replace(const TKqpCompileResult::TConstPtr& compileResult) 
         // Preserve the existing text lookup when this prepared UID changes mode.
         QueryIndex.try_emplace(*compileResult->Query, compileResult->Uid);
         EraseQueryIndex(previous);
-        DecBytes(previous.PreparedQuery->ByteSize());
-        IncBytes(compileResult->PreparedQuery->ByteSize());
     }
+    DecBytes(CachedQueryByteSize(previous));
+    IncBytes(CachedQueryByteSize(*compileResult));
     Snapshot.Erase(previous.Uid);
     item.Value.CompileResult = compileResult;
     Snapshot.Insert(compileResult->Uid, compileResult, TInstant::Now());

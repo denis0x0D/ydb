@@ -11,6 +11,7 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join_cbo_factory.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
+#include <ydb/core/kqp/opt/rbo/protos/kqp_rbo_snapshot.pb.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 #include <ydb/library/yql/dq/opt/dq_opt_join_cbo_factory.h>
@@ -28,6 +29,7 @@
 #include <ydb/library/yql/providers/generic/provider/yql_generic_state.h>
 #include <ydb/library/yql/providers/ydb_external/provider/yql_ydb_external_provider.h>
 
+#include <yql/essentials/ast/serialize/yql_expr_serialize.h>
 #include <yql/essentials/core/yql_opt_proposed_by_data.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/services/yql_plan.h>
@@ -435,7 +437,19 @@ public:
         , QueryText(query.Text)
         , SqlVersion(sqlVersion)
         , KeepInCache(keepInCache)
-        , CommandTagName(commandTagName) {}
+        , CommandTagName(commandTagName)
+        , SqlParsingSkipped(transformCtx && transformCtx->InputPreCboSnapshot.has_value())
+    {
+        if (TransformCtx && SqlVersion && TransformCtx->Config->GetEnableNewRBO() &&
+            TransformCtx->Config->GetEnableNewRboPreCboSnapshot())
+        {
+            try {
+                SqlFrontendGraph = SerializeGraph(*GetExprRoot(), ExprCtx, TSerializedExprGraphComponents::Positions);
+            } catch (const std::exception& e) {
+                YQL_CLOG(DEBUG, CoreDq) << "Cannot save translated query for pre-CBO replay: " << e.what();
+            }
+        }
+    }
 
     void FillResult(TResult& prepareResult) const override {
         if (!prepareResult.Success()) {
@@ -465,7 +479,11 @@ public:
         prepareResult.QueryAst = prepareResult.PreparingQuery->GetPhysicalQuery().GetQueryAst();
         if (TransformCtx) {
             prepareResult.PreCboSnapshot = std::exchange(TransformCtx->PreCboSnapshot, std::nullopt);
+            if (prepareResult.PreCboSnapshot && SqlFrontendGraph) {
+                SaveSqlFrontend(*prepareResult.PreCboSnapshot);
+            }
         }
+        prepareResult.SqlParsingSkipped = SqlParsingSkipped;
 
         prepareResult.NeedToSplit = false;
         prepareResult.AllowCache = KeepInCache;
@@ -473,6 +491,25 @@ public:
     }
 
 private:
+    void SaveSqlFrontend(TString& snapshotBytes) const {
+        NKikimrKqpRbo::TPreCboSnapshot snapshot;
+        if (!snapshot.ParseFromString(snapshotBytes) || snapshot.HasSqlFrontend()) {
+            return;
+        }
+
+        auto& frontend = *snapshot.MutableSqlFrontend();
+        frontend.SetQueryExpr(*SqlFrontendGraph);
+        NYql::NProto::TTranslationSettings translationSettings;
+        NSQLTranslation::Serialize(QueryCtx->TranslationSettings, translationSettings);
+        frontend.SetTranslationSettings(translationSettings.SerializeAsString());
+        frontend.SetSqlVersion(*SqlVersion);
+        frontend.SetKeepInCache(KeepInCache);
+        if (CommandTagName) {
+            frontend.SetCommandTagName(*CommandTagName);
+        }
+        snapshotBytes = snapshot.SerializeAsString();
+    }
+
     TIntrusivePtr<TKikimrQueryContext> QueryCtx;
     NYql::TExprContext& ExprCtx;
     TIntrusivePtr<TKqlTransformContext> TransformCtx;
@@ -480,6 +517,8 @@ private:
     TMaybe<TSqlVersion> SqlVersion;
     bool KeepInCache;
     TMaybe<TString> CommandTagName;
+    bool SqlParsingSkipped;
+    std::optional<TString> SqlFrontendGraph;
 };
 
 class TAsyncPrepareNeedToSplitYqlResult : public IKikimrAsyncResult<IKqpHost::TQueryResult> {
@@ -1442,17 +1481,21 @@ public:
     }
 
 private:
+    void ConfigureTranslationSettings(const TKqpQueryRef& query, TKqpTranslationSettingsBuilder& settingsBuilder) const {
+        settingsBuilder.SetKqpTablePathPrefix(SessionCtx->Config()._KqpTablePathPrefix.Get().GetRef())
+            .SetIsEnableExternalDataSources(SessionCtx->Config().FeatureFlags.GetEnableExternalDataSources())
+            .SetQueryParameters(query.ParameterTypes)
+            .SetApplicationName(ApplicationName)
+            .SetFromConfig(SessionCtx->Config());
+    }
+
     TCompileExprResult CompileQuery(const TKqpQueryRef& query, bool isSql, TExprContext& ctx, TMaybe<TSqlVersion>& sqlVersion,
         TKqpTranslationSettingsBuilder& settingsBuilder) const
     {
         TCompileExprResult result;
         NYql::TAstParseResult queryAst;
         {
-            settingsBuilder.SetKqpTablePathPrefix(SessionCtx->Config()._KqpTablePathPrefix.Get().GetRef())
-                .SetIsEnableExternalDataSources(SessionCtx->Config().FeatureFlags.GetEnableExternalDataSources())
-                .SetQueryParameters(query.ParameterTypes)
-                .SetApplicationName(ApplicationName)
-                .SetFromConfig(SessionCtx->Config());
+            ConfigureTranslationSettings(query, settingsBuilder);
             TCompileTraceScope traceScope(SessionCtx->Query().CompileTrace.Get(), TCompileTraceLevels::Phase,
                 "Parse query");
             NSQLTranslation::TTranslationSettings effectiveSettings;
@@ -1549,9 +1592,61 @@ private:
         return result;
     }
 
-    TCompileExprResult CompileYqlQuery(const TKqpQueryRef& query, bool isSql, TExprContext& ctx, TMaybe<TSqlVersion>& sqlVersion,
-        TKqpTranslationSettingsBuilder& settingsBuilder) const
+    TCompileExprResult RestoreTranslatedQuery(const TKqpQueryRef& query, TExprContext& ctx, TMaybe<TSqlVersion>& sqlVersion,
+        TKqpTranslationSettingsBuilder& settingsBuilder, const TString& snapshotBytes) const
     {
+        NKikimrKqpRbo::TPreCboSnapshot snapshot;
+        if (!snapshot.ParseFromString(snapshotBytes) || !snapshot.HasSqlFrontend() || snapshot.RootsSize() == 0) {
+            return {};
+        }
+        const auto& frontend = snapshot.GetSqlFrontend();
+        NYql::NProto::TTranslationSettings translationSettings;
+        if (frontend.GetQueryExpr().empty() || frontend.GetSqlVersion() != 1 ||
+            !translationSettings.ParseFromString(frontend.GetTranslationSettings()))
+        {
+            return {};
+        }
+
+        const auto issues = ctx.IssueManager.GetIssues();
+        try {
+            TCompileTraceScope trace(SessionCtx->Query().CompileTrace.Get(), TCompileTraceLevels::Phase,
+                "Restore translated query");
+            auto expr = DeserializeGraph(TPosition(), frontend.GetQueryExpr(), ctx);
+            if (!expr) {
+                ctx.IssueManager.Reset(issues);
+                return {};
+            }
+            ConfigureTranslationSettings(query, settingsBuilder);
+            auto effectiveSettings = settingsBuilder.Build(ctx);
+            NSQLTranslation::Deserialize(translationSettings, effectiveSettings);
+            SessionCtx->Query().TranslationSettings = std::move(effectiveSettings);
+            sqlVersion = frontend.GetSqlVersion();
+            TransformCtx->InputPreCboSnapshot = snapshotBytes;
+
+            TCompileExprResult result;
+            result.QueryExpr = std::move(expr);
+            result.KeepInCache = frontend.GetKeepInCache();
+            if (frontend.HasCommandTagName()) {
+                result.CommandTagName = frontend.GetCommandTagName();
+            }
+            trace.SetSuccess(true);
+            return result;
+        } catch (const std::exception& e) {
+            YQL_CLOG(DEBUG, CoreDq) << "Cannot restore translated query from pre-CBO snapshot: " << e.what();
+            ctx.IssueManager.Reset(issues);
+            return {};
+        }
+    }
+
+    TCompileExprResult CompileYqlQuery(const TKqpQueryRef& query, bool isSql, TExprContext& ctx, TMaybe<TSqlVersion>& sqlVersion,
+        TKqpTranslationSettingsBuilder& settingsBuilder, const std::optional<TString>& preCboSnapshot = std::nullopt) const
+    {
+        if (isSql && preCboSnapshot && SessionCtx->Config().GetEnableNewRBO() && SessionCtx->Config().GetEnableNewRboPreCboSnapshot()) {
+            auto restored = RestoreTranslatedQuery(query, ctx, sqlVersion, settingsBuilder, *preCboSnapshot);
+            if (restored.QueryExpr) {
+                return restored;
+            }
+        }
         auto compileResult = CompileQuery(query, isSql, ctx, sqlVersion, settingsBuilder);
         if (!compileResult.QueryExpr || compileResult.NeedToSplit) {
             return compileResult;
@@ -1673,7 +1768,7 @@ private:
         settingsBuilder.SetSqlAutoCommit(false)
             .SetFromConfig(SessionCtx->Config())
             .SetYqlSelect(GetYqlSelect(settings));
-        auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder);
+        auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder, settings.PreCboSnapshot);
         if (!compileResult.QueryExpr) {
             return nullptr;
         }
@@ -1762,7 +1857,7 @@ private:
                 .SetFromConfig(SessionCtx->Config())
                 .SetValidateViewStatement(!settings.IsInternalCall.GetOrElse(false))
                 .SetYqlSelect(GetYqlSelect(settings));
-            auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder);
+            auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder, settings.PreCboSnapshot);
 
             if (compileResult.NeedToSplit) {
                 return MakeIntrusive<TAsyncPrepareNeedToSplitYqlResult>();
@@ -1841,7 +1936,7 @@ private:
         settingsBuilder.SetSqlAutoCommit(false)
             .SetFromConfig(SessionCtx->Config())
             .SetYqlSelect(GetYqlSelect(prepareSettings));
-        auto compileResult = CompileYqlQuery(query, true, ctx, sqlVersion, settingsBuilder);
+        auto compileResult = CompileYqlQuery(query, true, ctx, sqlVersion, settingsBuilder, prepareSettings.PreCboSnapshot);
         YQL_ENSURE(!compileResult.NeedToSplit);
         if (!compileResult.QueryExpr) {
             return nullptr;

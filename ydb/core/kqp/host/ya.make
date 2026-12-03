@@ -20,6 +20,7 @@ PEERDIR(
     ydb/core/kqp/gateway/utils
     ydb/core/kqp/opt
     ydb/core/kqp/opt/cbo/solver
+    ydb/core/kqp/opt/rbo/protos
     ydb/core/kqp/provider
     ydb/core/kqp/query_compiler/remote_embedder
     ydb/core/kqp/query_data
@@ -40,6 +41,7 @@ PEERDIR(
     ydb/library/yql/providers/ydb_external/common
     ydb/library/yql/providers/ydb_external/provider
     ydb/library/yql/providers/yt/provider
+    yql/essentials/ast/serialize
     yql/essentials/core
     yql/essentials/core/services
     yql/essentials/minikql/invoke_builtins

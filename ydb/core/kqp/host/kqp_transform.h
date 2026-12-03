@@ -48,6 +48,7 @@ struct TKqlTransformContext : TThrRefBase {
     TOptimizerCacheOutput CacheOutput;
     // Serialized NKikimrKqpRbo::TPreCboSnapshot captured by the new RBO, if the plan supports one.
     std::optional<TString> PreCboSnapshot;
+    std::optional<TString> InputPreCboSnapshot;
     TMaybe<NYql::NNodes::TKiDataQueryBlocks> DataQueryBlocks;
 
     void Reset();

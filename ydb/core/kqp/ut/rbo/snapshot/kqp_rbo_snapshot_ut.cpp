@@ -9,6 +9,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_transformer.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_workload_helpers.h>
 #include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
@@ -268,6 +269,13 @@ Y_UNIT_TEST_SUITE(KqpRboSnapshot) {
         root->PlanProps.ResultIndex = 0;
         NKikimrKqpRbo::TPreCboSnapshot snapshot;
         *snapshot.AddRoots() = SerializePlanRoot(*root, ctx);
+        // A view can be a dependency even when the saved plan no longer refers to it.
+        auto& view = *snapshot.AddSchemaDependencies();
+        view.SetCluster("cluster");
+        view.SetPath("/Root/view");
+        view.SetOwnerId(1);
+        view.SetTableId(2);
+        view.SetSchemaVersion(3);
 
         auto registry = NMiniKQL::CreateFunctionRegistry(NMiniKQL::CreateBuiltinRegistry());
         auto config = MakeIntrusive<NYql::TKikimrConfiguration>();
@@ -276,6 +284,12 @@ Y_UNIT_TEST_SUITE(KqpRboSnapshot) {
         auto queryCtx = MakeIntrusive<NYql::TKikimrQueryContext>(registry.Get(), CreateDefaultTimeProvider(), CreateDefaultRandomProvider());
         queryCtx->Type = NYql::EKikimrQueryType::Query;
         auto tables = MakeIntrusive<NYql::TKikimrTablesData>();
+        auto& viewDescription = tables->GetOrAddTable("cluster", "/Root", "/Root/view");
+        viewDescription.Metadata = MakeIntrusive<NYql::TKikimrTableMetadata>();
+        viewDescription.Metadata->DoesExist = true;
+        viewDescription.Metadata->Kind = NYql::EKikimrTableKind::View;
+        viewDescription.Metadata->PathId = {1, 2};
+        viewDescription.Metadata->SchemaVersion = 3;
         auto optimizeCtx = MakeIntrusive<NOpt::TKqpOptimizeContext>("cluster", config, queryCtx, tables, nullptr);
         auto transformCtx = MakeIntrusive<TKqlTransformContext>(config, queryCtx, tables);
         optimizeCtx->PreCboSnapshot = snapshot.SerializeAsString();
@@ -298,16 +312,32 @@ Y_UNIT_TEST_SUITE(KqpRboSnapshot) {
             *tables, "cluster", "/Root", nullptr, *registry, transformCtx);
         auto rewriteSelect = CreateKqpRewriteSelectTransformer(optimizeCtx, typeCtx, *transformer);
 
-        // RewriteSelect expects a KqlQueryList. A valid snapshot needs only a source position here.
-        auto input = ctx.NewAtom(pos, "snapshot");
-        NYql::TExprNode::TPtr rewritten;
-        UNIT_ASSERT_C(rewriteSelect->Transform(input, rewritten, ctx) == NYql::IGraphTransformer::TStatus::Ok,
-            ctx.IssueManager.GetIssues().ToString());
-        UNIT_ASSERT(rewritten == input);
-        NYql::TExprNode::TPtr output;
-        const auto status = transformer->Transform(rewritten, output, ctx);
-        UNIT_ASSERT_C(status == NYql::IGraphTransformer::TStatus::Ok, ctx.IssueManager.GetIssues().ToString());
-        UNIT_ASSERT(output && NYql::NNodes::TKqpPhysicalQuery::Match(output.Get()));
+        // Only the saved plan contains a result. An empty query list exercises the fallback.
+        auto input = NYql::NNodes::Build<NYql::NNodes::TKqlQueryList>(ctx, pos).Done().Ptr();
+        const auto assertRestore = [&](bool expected) {
+            ctx.IssueManager.Reset();
+            transformCtx->Reset();
+            rewriteSelect->Rewind();
+            transformer->Rewind();
+            NYql::TExprNode::TPtr rewritten;
+            UNIT_ASSERT_C(rewriteSelect->Transform(input, rewritten, ctx) == NYql::IGraphTransformer::TStatus::Ok,
+                ctx.IssueManager.GetIssues().ToString());
+            UNIT_ASSERT(rewritten == input);
+            NYql::TExprNode::TPtr output;
+            const auto status = transformer->Transform(rewritten, output, ctx);
+            const auto expectedStatus = expected ? NYql::IGraphTransformer::TStatus::Ok : NYql::IGraphTransformer::TStatus::Error;
+            UNIT_ASSERT_C(status == expectedStatus, ctx.IssueManager.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(output && NYql::NNodes::TKqpPhysicalQuery::Match(output.Get()), expected);
+        };
+
+        assertRestore(true);
+        viewDescription.Metadata->SchemaVersion = 4;
+        assertRestore(false);
+        viewDescription.Metadata->SchemaVersion = 3;
+        viewDescription.Metadata->PathId = {1, 5};
+        assertRestore(false);
+        tables->Reset();
+        assertRestore(false);
     }
 
     Y_UNIT_TEST_TWIN(CompileResponseSnapshotFlag, SnapshotEnabled) {
@@ -347,7 +377,65 @@ Y_UNIT_TEST_SUITE(KqpRboSnapshot) {
             NKikimrKqpRbo::TPreCboSnapshot snapshot;
             UNIT_ASSERT(snapshot.ParseFromString(*snapshotBytes));
             UNIT_ASSERT_VALUES_EQUAL(snapshot.RootsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(snapshot.SchemaDependenciesSize(), 1);
+            const auto& table = snapshot.GetSchemaDependencies(0);
+            UNIT_ASSERT_VALUES_EQUAL(table.GetPath(), "/Root/snapshot_input");
+            UNIT_ASSERT(table.GetSchemaVersion() > 0);
         }
+    }
+
+    Y_UNIT_TEST(CompileResponseSnapshotFlagRecompile) {
+        TKikimrRunner kikimr(TKikimrSettings(MakeAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto execute = [&](const TString& sql) {
+            auto result = kikimr.RunCall([&] {
+                return kikimr.GetQueryClient().ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        execute("CREATE TABLE `/Root/snapshot_recompile` (id Int64 NOT NULL, PRIMARY KEY (id));");
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto service = MakeKqpCompileServiceID(runtime.GetNodeId());
+        const auto edge = runtime.AllocateEdgeActor();
+        auto guc = std::make_shared<TGUCSettings>();
+        auto context = MakeIntrusive<TUserRequestContext>("snapshot-recompile", "/Root", "snapshot-recompile");
+        TIntrusiveConstPtr<NACLib::TUserToken> token = new NACLib::TUserToken("root@builtin", {});
+        TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
+            "DECLARE $id AS Int64; SELECT * FROM `/Root/snapshot_recompile` WHERE id = $id;",
+            TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY), nullptr, *guc);
+
+        auto receive = [&] {
+            auto response = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(edge, TDuration::Seconds(30));
+            UNIT_ASSERT(response && response->Get()->CompileResult);
+            auto result = response->Get()->CompileResult;
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Status, Ydb::StatusIds::SUCCESS, result->Issues.ToString());
+            UNIT_ASSERT(result->PreparedQuery && result->PreCboSnapshot);
+            UNIT_ASSERT_VALUES_EQUAL(result->PreparedQuery->GetParameters().size(), 1);
+            return result;
+        };
+        runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(
+            token, "", Nothing(), std::move(query), true, false, TInstant::Max(), nullptr, guc, Nothing(),
+            std::make_shared<std::atomic<bool>>(true), context)));
+        const auto initial = receive();
+        UNIT_ASSERT(!initial->SqlParsingSkipped);
+
+        auto recompile = [&] {
+            runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvRecompileRequest(
+                token, "", initial->Uid, Nothing(), false, TInstant::Max(), nullptr, guc, Nothing(),
+                std::make_shared<std::atomic<bool>>(true), context)));
+            auto result = receive();
+            UNIT_ASSERT(result->SqlParsingSkipped);
+            return result;
+        };
+        const auto restored = recompile();
+        UNIT_ASSERT_VALUES_EQUAL(restored->PreCboSnapshot->Bytes, initial->PreCboSnapshot->Bytes);
+
+        // The translated expression still expands SELECT * against the current schema.
+        execute("ALTER TABLE `/Root/snapshot_recompile` ADD COLUMN data String;");
+        const auto refreshed = recompile();
+        UNIT_ASSERT_UNEQUAL(refreshed->PreCboSnapshot->Bytes, initial->PreCboSnapshot->Bytes);
+        const auto& physical = refreshed->PreparedQuery->GetPhysicalQuery();
+        UNIT_ASSERT_VALUES_EQUAL(physical.GetResultBindings(0).GetResultSetMeta().columns_size(), 2);
     }
 
     Y_UNIT_TEST_TWIN(TPCH, ColumnStore) {

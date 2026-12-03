@@ -26,6 +26,7 @@ void TKqlTransformContext::Reset() {
     ExplainTransformerInput = nullptr;
     PlanJson.reset();
     PreCboSnapshot.reset();
+    InputPreCboSnapshot.reset();
     DataQueryBlocks = Nothing();
     CacheOutput.Clear();
 }
