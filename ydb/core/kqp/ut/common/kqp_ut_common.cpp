@@ -221,7 +221,11 @@ TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
 
     NKikimrConfig::TAppConfig appConfig = settings.AppConfig;
     appConfig.MutableColumnShardConfig()->SetDisabledOnSchemeShard(false);
-    appConfig.MutableTableServiceConfig()->SetEnableRowsDuplicationCheck(true);
+    auto* tableService = appConfig.MutableTableServiceConfig();
+    tableService->SetEnableRowsDuplicationCheck(true);
+    if (!tableService->HasEnableFallbackOnRowTables() && GetEnv("KQP_UT_ROW_RBO_AUDIT") == "row") {
+        tableService->SetEnableFallbackOnRowTables(false);
+    }
     if (settings.EnableStorageProxy) {
         NFq::TCheckpointCoordinatorSettings::DefaultCheckpointingPeriod = settings.CheckpointPeriod;
 
