@@ -679,4 +679,7 @@ message TTableServiceConfig {
     optional bool EnableNewYqlParser = 162 [default = false, (InvalidateCompileCache) = true];
     // Enable optional compiler initialization, allocation and plan-finalization optimizations.
     optional bool EnableCompilerOptimizations = 163 [default = false, (InvalidateCompileCache) = true];
+
+    // Compile managed streaming queries with the legacy optimizer even when new RBO is enabled.
+    optional bool EnableFallbackOnStreamingQueries = 164 [default = true, (InvalidateCompileCache) = true];
 };
