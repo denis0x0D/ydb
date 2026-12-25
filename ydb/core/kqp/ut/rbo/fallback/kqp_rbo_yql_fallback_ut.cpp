@@ -421,7 +421,10 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     }
 
     Y_UNIT_TEST(RowTableFallbackDefaults) {
-        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false));
+        TKikimrSettings settings;
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        const bool fallbackOnRowTables = settings.AppConfig.GetTableServiceConfig().GetEnableFallbackOnRowTables();
+        TKikimrRunner kikimr(settings.SetWithSampleTables(false));
         CreateSimpleTable(kikimr);
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
 
@@ -434,16 +437,20 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto read = session.ExecuteQuery("SELECT a FROM `/Root/t1` WHERE b = 10;",
             NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
-        UNIT_ASSERT_C(!HasFallbackIssue(read.GetIssues()), read.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(HasFallbackIssue(read.GetIssues()), fallbackOnRowTables, read.GetIssues().ToString());
+        if (fallbackOnRowTables) {
+            UNIT_ASSERT_STRING_CONTAINS(read.GetIssues().ToString(), "Fallback due to row table flag");
+        }
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(read.GetResultSet(0)), "[[1]]");
         const auto after = GetNewRBOCompileCounters(kikimr);
-        UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 1);
-        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+        UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + (fallbackOnRowTables ? 0 : 1));
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second + (fallbackOnRowTables ? 1 : 0));
 
         auto multi = session.ExecuteQuery("SELECT a FROM `/Root/t1` WHERE a = 1; SELECT a FROM `/Root/t1` WHERE a = 1;",
             NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(multi.IsSuccess(), multi.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(multi.GetIssues().ToString(), "Fallback due to multiple statements flag");
+        UNIT_ASSERT_STRING_CONTAINS(multi.GetIssues().ToString(),
+            fallbackOnRowTables ? "Fallback due to row table flag" : "Fallback due to multiple statements flag");
         UNIT_ASSERT_VALUES_EQUAL(multi.GetResultSets().size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(multi.GetResultSet(0)), "[[1]]");
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(multi.GetResultSet(1)), "[[1]]");

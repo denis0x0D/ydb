@@ -21,6 +21,7 @@ inline NKikimrConfig::TAppConfig RowTablePlanConfig(bool newRbo, NKikimrConfig::
     config.SetEnableNewRBO(newRbo);
     config.SetNewRBORolloutRatio(1.0);
     config.SetEnableFallbackOnRowTables(false);
+    config.SetEnableFallbackOnDML(true);
     config.SetEnableFallbackOnMultipleStatements(false);
     return appConfig;
 }

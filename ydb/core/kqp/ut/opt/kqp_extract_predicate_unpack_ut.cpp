@@ -1,5 +1,6 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
-#include <ydb/core/kqp/ut/rbo/effects/kqp_effects_helpers.h>
+#include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
@@ -163,12 +164,11 @@ TDataQueryResult Test(
     bool withPgTypes = false,
     std::optional<bool> newRbo = std::nullopt)
 {
-    TKikimrSettings settings;
+    TKikimrSettings settings(newRbo ? RowTablePlanConfig(*newRbo) : NKikimrConfig::TAppConfig());
     settings.SetDomainRoot(KikimrDefaultUtDomainRoot);
     settings.SetDisablePgCompatibility(!withPgTypes);
     if (newRbo.has_value()) {
         settings.SetWithSampleTables(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
     }
     TKikimrRunner kikimr(settings);
     auto db = kikimr.GetTableClient();
@@ -178,9 +178,7 @@ TDataQueryResult Test(
     if (withPgTypes) {
         PreparePgTablesToUnpack(session);
     }
-    if (newRbo.value_or(false)) {
-        EnableNewRbo(kikimr);
-    }
+    const auto before = NYqlTests::GetNewRBOCompileCounters(kikimr);
 
     TExecDataQuerySettings execSettings;
     execSettings.CollectQueryStats(ECollectQueryStatsMode::Basic);
@@ -195,6 +193,9 @@ TDataQueryResult Test(
     UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
     UNIT_ASSERT(explain.GetPlan().contains("Lookup"));
     if (newRbo.value_or(false)) {
+        const auto after = NYqlTests::GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT(after.first > before.first);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
         // A base-table lookup after an index scan alone would also satisfy the plan check.
         UNIT_ASSERT_C(explain.GetAst().contains("KqpIndexLookupJoin"), explain.GetAst());
     }
