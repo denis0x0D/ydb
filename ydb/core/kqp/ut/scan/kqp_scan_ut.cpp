@@ -177,10 +177,9 @@ Y_UNIT_TEST_SUITE(KqpScan) {
     }
 
     Y_UNIT_TEST_TWIN(RejectUnsupportedSamplingHints, NewRbo) {
-        TKikimrSettings settings;
+        TKikimrSettings settings(RowTablePlanConfig(NewRbo));
         settings.SetWithSampleTables(false);
         settings.SetInitFederatedQuerySetupFactory(true);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableDqSourceStreamLookupJoin(true);
         settings.AppConfig.MutableFeatureFlags()->SetEnableDqSourceStreamLookupJoinLocalLookups(true);

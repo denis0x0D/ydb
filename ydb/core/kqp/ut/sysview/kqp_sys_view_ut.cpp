@@ -1656,13 +1656,13 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         UNIT_ASSERT_VALUES_EQUAL(deliveredWarnings, warningsBefore);
     }
 
-    Y_UNIT_TEST_TWIN(CompileCacheQueriesCompositeKeyRanges, SysViewSource) {
+    Y_UNIT_TEST_QUAD(CompileCacheQueriesCompositeKeyRanges, SysViewSource, NewRbo) {
         // The key is (NodeId, QueryId). A border that carries QueryId must keep
         // the boundary node and bound QueryId on that node only; inner nodes
         // are listed completely.
         NKikimrConfig::TFeatureFlags featureFlags;
         featureFlags.SetEnableCompileCacheView(true);
-        TKikimrSettings settings;
+        TKikimrSettings settings(RowTablePlanConfig(NewRbo));
         settings.SetNodeCount(3).SetWithSampleTables(false).SetUseRealThreads(false).SetFeatureFlags(featureFlags);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpSysViewSourceRead(SysViewSource);
         TKikimrRunner kikimr(settings);

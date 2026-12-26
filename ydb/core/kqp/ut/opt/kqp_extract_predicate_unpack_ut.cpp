@@ -159,17 +159,15 @@ Y_UNIT_TEST_SUITE(KqpExtractPredicateLookup) {
 TDataQueryResult Test(
     const TString& query,
     const TString& answer,
-    THashSet<TString> allowScans = {},
-    NYdb::TParams params = TParamsBuilder().Build(),
-    bool withPgTypes = false,
-    std::optional<bool> newRbo = std::nullopt)
+    THashSet<TString> allowScans,
+    NYdb::TParams params,
+    bool withPgTypes,
+    bool newRbo)
 {
-    TKikimrSettings settings(newRbo ? RowTablePlanConfig(*newRbo) : NKikimrConfig::TAppConfig());
+    TKikimrSettings settings(RowTablePlanConfig(newRbo));
     settings.SetDomainRoot(KikimrDefaultUtDomainRoot);
     settings.SetDisablePgCompatibility(!withPgTypes);
-    if (newRbo.has_value()) {
-        settings.SetWithSampleTables(false);
-    }
+    settings.SetWithSampleTables(false);
     TKikimrRunner kikimr(settings);
     auto db = kikimr.GetTableClient();
     auto session = db.CreateSession().GetValueSync().GetSession();
@@ -192,7 +190,7 @@ TDataQueryResult Test(
     auto explain = session.ExplainDataQuery(query).ExtractValueSync();
     UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
     UNIT_ASSERT(explain.GetPlan().contains("Lookup"));
-    if (newRbo.value_or(false)) {
+    if (newRbo) {
         const auto after = NYqlTests::GetNewRBOCompileCounters(kikimr);
         UNIT_ASSERT(after.first > before.first);
         UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
@@ -487,7 +485,7 @@ Y_UNIT_TEST_TWIN(PointJoin, NewRbo) {
         {"/Root/SimpleKey", "/Root/UintComplexKeyWithIndex/Index/indexImplTable"},
         TParamsBuilder().AddParam("$p").Int32(3).Build().Build(), /*withPgTypes=*/false, NewRbo);
 
-    // Keep the pgint4 query on its original optimizer settings.
+    // Keep the pgint4 query on the legacy optimizer.
     if (NewRbo) {
         return;
     }
@@ -506,7 +504,7 @@ Y_UNIT_TEST_TWIN(PointJoin, NewRbo) {
             ["2";"103";["Value3"];"103";["Value23"]]
         ])",
         {"/Root/PgKey"},
-        TParamsBuilder().AddParam("$p").Pg(TPgValue(TPgValue::VK_TEXT, "1", TPgType("pgint4"))).Build().Build(), /* withPgTypes */ true);
+        TParamsBuilder().AddParam("$p").Pg(TPgValue(TPgValue::VK_TEXT, "1", TPgType("pgint4"))).Build().Build(), /*withPgTypes=*/true, NewRbo);
 }
 
 Y_UNIT_TEST_TWIN(SqlInJoin, NewRbo) {
