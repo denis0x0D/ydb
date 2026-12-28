@@ -11,14 +11,12 @@
 namespace NKikimr {
 namespace NKqp {
 
+TQueryExecutionMetadata ExtractQueryExecutionMetadata(const NYql::NNodes::TKiDataQueryBlocks& blocks, NYql::TExprContext& ctx);
+
 class IKqpQueryCompiler : public TThrRefBase {
 public:
     virtual bool CompilePhysicalQuery(const NYql::NNodes::TKqpPhysicalQuery& query,
         const TQueryExecutionMetadata& metadata, NKqpProto::TKqpPhyQuery& queryProto,
-        NYql::TExprContext& ctx) = 0;
-
-    virtual bool CompilePhysicalQuery(const NYql::NNodes::TKqpPhysicalQuery& query,
-        const NYql::NNodes::TKiDataQueryBlocks& dataQueryBlocks, NKqpProto::TKqpPhyQuery& queryProto,
         NYql::TExprContext& ctx) = 0;
 };
 

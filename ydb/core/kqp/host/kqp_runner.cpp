@@ -1,6 +1,7 @@
 #include "kqp_host_impl.h"
 
 #include <ydb/core/kqp/opt/rbo/kqp_native_query.h>
+#include <ydb/core/kqp/opt/rbo/protos/kqp_rbo_snapshot.pb.h>
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace_transformer.h>
@@ -110,7 +111,7 @@ public:
             auto& preparedQuery = *TransformCtx.QueryCtx->PreparingQuery;
             TKqpPhysicalQuery physicalQuery(input);
 
-            YQL_ENSURE(TransformCtx.NativeQuery || TransformCtx.DataQueryBlocks);
+            YQL_ENSURE(TransformCtx.Execution);
             auto compiler = CreateKqpQueryCompiler(Cluster, Database, FuncRegistry, TypesCtx, OptimizeCtx, Config);
             if (!ctx.IssueManager.GetIssues().Empty()) {
                 bool errorFound = false;
@@ -139,9 +140,7 @@ public:
                 return TStatus::Error;
             }
 
-            auto ret = TransformCtx.NativeQuery
-                ? compiler->CompilePhysicalQuery(physicalQuery, TransformCtx.NativeQuery->Execution, *preparedQuery.MutablePhysicalQuery(), ctx)
-                : compiler->CompilePhysicalQuery(physicalQuery, *TransformCtx.DataQueryBlocks, *preparedQuery.MutablePhysicalQuery(), ctx);
+            const auto ret = compiler->CompilePhysicalQuery(physicalQuery, *TransformCtx.Execution, *preparedQuery.MutablePhysicalQuery(), ctx);
             if (!ret) {
                 ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "Failed to compile physical query."));
                 return TStatus::Error;
@@ -218,7 +217,7 @@ public:
             return;
         }
         // Providers need this annotator during frontend compilation. The runner
-        // pipelines are built by PrepareQueryInternal/PrepareNativeQuery after
+        // pipelines are built by PrepareQueryInternal/PrepareDirectQuery after
         // query settings and the frontend choice are known; building them here
         // only creates a second, unused copy.
         sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config));
@@ -280,8 +279,18 @@ public:
         return PrepareQueryInternal(cluster, dataQueryBlocks, ctx, settings);
     }
 
-    TIntrusivePtr<TAsyncQueryResult> PrepareNativeQuery(std::shared_ptr<TNativeQuery> query, TExprContext& ctx) override {
+    TIntrusivePtr<TAsyncQueryResult> PrepareDirectQuery(TExprContext& ctx) override {
         YQL_ENSURE(TransformCtx->QueryCtx->PrepareOnly && Config->GetEnableNewRBO());
+        TransformCtx->Reset();
+        if (const auto* metadata = TransformCtx->GetSnapshotFrontend()) {
+            auto& execution = TransformCtx->Execution.emplace();
+            execution.TableOperations.assign(metadata->GetTableOperations().begin(), metadata->GetTableOperations().end());
+            execution.DiscardResults.assign(metadata->GetDiscardResults().begin(), metadata->GetDiscardResults().end());
+            execution.HasUncommittedChangesRead = metadata->GetHasUncommittedChangesRead();
+            return RunDirectQuery(ctx);
+        }
+        const auto& query = TransformCtx->NativeQuery;
+        YQL_ENSURE(query);
         if (TransformCtx->QueryCtx->Type == EKikimrQueryType::Scan && query->Results.size() != 1) {
             ctx.AddError(YqlIssue(TPosition(), TIssuesIds::KIKIMR_PRECONDITION_FAILED,
                 "Scan query should have a single result set."));
@@ -302,17 +311,67 @@ public:
                 for (const auto& column : query->Results[i].ColumnHints) { *result.AddColumnHints() = column; }
             }
         }
-        TransformCtx->Reset();
-        // Native lowering has already checked each table's provider and identity.
+        TransformCtx->Execution = std::move(query->Execution);
+        CaptureFrontendMetadata(ctx);
+        return RunDirectQuery(ctx);
+    }
+
+private:
+    // The dependency set is complete here, including reads removed by early RBO rewrites.
+    // Leave unsupported queries on their existing compilation path.
+    void CaptureFrontendMetadata(TExprContext& ctx) {
+        const auto& execution = *TransformCtx->Execution;
+        auto metadata = std::move(TransformCtx->SnapshotMetadata);
+        auto& tables = SessionCtx->Tables();
+        if (!metadata || !ctx.IssueManager.GetIssues().Empty() || tables.GetBindings() ||
+            execution.DiscardResults.size() != 1 || execution.HasUncommittedChangesRead) {
+            return;
+        }
+
+        for (const auto& operation : execution.TableOperations) {
+            if (operation.GetOperation() != static_cast<ui32>(TYdbOperation::Select)) {
+                return;
+            }
+            *metadata->AddTableOperations() = operation;
+        }
+        metadata->AddDiscardResults(execution.DiscardResults.front());
+        metadata->SetHasUncommittedChangesRead(execution.HasUncommittedChangesRead);
+        const auto& prepared = *TransformCtx->QueryCtx->PreparingQuery;
+        *metadata->MutableParameters() = prepared.GetParameters();
+        *metadata->MutableResults() = prepared.GetResults();
+        for (const auto& [key, table] : tables.GetTables()) {
+            const auto& [cluster, path] = key;
+            const auto& desc = table.Metadata;
+            if (!desc || !desc->DoesExist || cluster != Cluster || path != desc->Name || desc->Temporary ||
+                table.GetTableType() != ETableType::Table || table.GetSysViewRewritten() ||
+                (desc->Kind != EKikimrTableKind::Datashard && desc->Kind != EKikimrTableKind::Olap)) {
+                return;
+            }
+            for (const auto& [_, column] : desc->Columns) {
+                if (column.DefaultExpression || column.IsBuildInProgress || column.SetNotNullInProgress) {
+                    return;
+                }
+            }
+            auto& dependency = *metadata->AddTables();
+            dependency.SetCluster(cluster);
+            dependency.SetPath(path);
+            dependency.SetPathId(desc->PathId.ToString());
+            dependency.SetSchemaVersion(desc->SchemaVersion);
+            dependency.SetKind(static_cast<ui32>(desc->Kind));
+            dependency.SetRequireStats(table.GetNeedsStats());
+            dependency.SetIndexImpl(tables.GetMainTableIfTableIsImplTableOfIndex(cluster, path) != nullptr);
+        }
+        TransformCtx->SnapshotMetadata = std::move(metadata);
+    }
+
+    TIntrusivePtr<TAsyncQueryResult> RunDirectQuery(TExprContext& ctx) {
         TGenericPlanner::CheckOptimizerInput(*OptimizeCtx, TypesCtx);
-        TransformCtx->NativeQuery = std::move(query);
         BuildQueryCtx->Reset();
         CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry);
         NewRBOTransformer->Rewind();
         return MakeIntrusive<TPrepareQueryAsyncResult>(ctx.NewWorld(TPositionHandle()), *NewRBOTransformer, ctx, *TransformCtx);
     }
 
-private:
     void ConfigureBlockEngine(bool isOlap) {
         if (isOlap) {
             if (TransformCtx->Config->DisableBlockExecution.Get().GetOrElse(false)) {
@@ -408,7 +467,8 @@ private:
             Transformer->Rewind();
         }
 
-        TransformCtx->DataQueryBlocks = dataQueryBlocks;
+        TransformCtx->Execution = ExtractQueryExecutionMetadata(dataQueryBlocks, ctx);
+        CaptureFrontendMetadata(ctx);
 
         if (Config->GetEnableNewRBO()) {
             YQL_CLOG(INFO, CoreDq) << "Taking the new RBO branch";
@@ -581,7 +641,7 @@ private:
                 .Add(Log("NewRBOPhysicalOptimize"), "LogNewRBOPhysicalOptimize")
                 .Add(CreateCompileTraceBegin(getTrace, TCompileTraceLevels::Phase, "Optimize query",
                     &optimization, newRbo), "TraceBeginOptimizeQuery");
-            if (!TransformCtx->NativeQuery) {
+            if (!TransformCtx->NativeQuery && !TransformCtx->GetSnapshotFrontend()) {
                 nativePipeline
                 .Add(CreateCompileTraceBegin(getTrace, TCompileTraceLevels::Step, "Annotate KQL query",
                     &passes), "TraceBeginAnnotateKqlQuery")

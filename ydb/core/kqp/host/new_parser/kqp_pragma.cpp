@@ -6,7 +6,8 @@
 namespace NKikimr::NKqp::NNewYql {
 
 bool ApplyProviderPragmas(const TScriptAST& script, const TProviderPragmas& pragmas,
-    NYql::TExprContext& ctx, NYql::TTypeAnnotationContext& types)
+    NYql::TExprContext& ctx, NYql::TTypeAnnotationContext& types,
+    const std::function<void(const NYql::TExprNode&)>& onConfigure)
 {
     using namespace NYql;
     for (const auto& statement : script.Statements) {
@@ -34,6 +35,9 @@ bool ApplyProviderPragmas(const TScriptAST& script, const TProviderPragmas& prag
             }
         }
         auto input = ctx.NewCallable(pos, "Configure!", std::move(args));
+        if (onConfigure) {
+            onConfigure(*input);
+        }
         TExprNode::TPtr output;
         const auto status = (*provider)->GetConfigurationTransformer().Transform(input, output, ctx);
         if (status == IGraphTransformer::TStatus::Error) { return false; }

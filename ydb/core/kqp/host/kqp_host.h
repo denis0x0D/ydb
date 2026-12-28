@@ -86,6 +86,7 @@ public:
     virtual ~IKqpHost() {}
 
     virtual TOptimizerCacheOutput TakeOptimizerCacheOutput() = 0;
+    virtual bool IsPreparingFromSnapshot() const = 0;
     virtual bool HasTableBindings() const = 0;
 
     /* Data queries */

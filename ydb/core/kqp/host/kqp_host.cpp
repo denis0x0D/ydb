@@ -9,6 +9,7 @@
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/opt/kqp_generic_plan.h>
+#include <ydb/core/kqp/opt/rbo/protos/kqp_rbo_snapshot.pb.h>
 #include "new_parser/kqp_new_parser.h"
 #include "new_parser/kqp_name_resolver.h"
 #include "new_parser/kqp_pragma.h"
@@ -758,13 +759,13 @@ private:
 // A resolver requests catalog IO without constructing provider Read! nodes.
 struct TNativeMetadataPending {};
 
-// Select a metadata round, the native runner, or deferred legacy compilation.
+// Select a metadata round, the direct runner, or deferred legacy compilation.
 // Retry only after a metadata round completes; the selected transformer owns all
 // asynchronous work until its completion.
-class TNativeFrontendTransformer : public TGraphTransformerBase {
+class TDirectFrontendTransformer : public TGraphTransformerBase {
 public:
     using TSelect = std::function<std::pair<IGraphTransformer*, bool>(TExprNode::TPtr&, TExprContext&)>;
-    explicit TNativeFrontendTransformer(TSelect select) : Select(std::move(select)) {}
+    explicit TDirectFrontendTransformer(TSelect select) : Select(std::move(select)) {}
 
     TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
         output = input;
@@ -799,14 +800,14 @@ private:
     bool Retry = false;
 };
 
-class TPrepareNativeQueryTransformer : public TGraphTransformerBase {
+class TPrepareDirectQueryTransformer : public TGraphTransformerBase {
 public:
-    TPrepareNativeQueryTransformer(TIntrusivePtr<IKqpRunner> runner, TIntrusivePtr<TKqlTransformContext> transformCtx)
-        : Runner(std::move(runner)), TransformCtx(std::move(transformCtx)) {}
+    explicit TPrepareDirectQueryTransformer(TIntrusivePtr<IKqpRunner> runner)
+        : Runner(std::move(runner)) {}
 
     TStatus DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) override {
         output = input;
-        if (!Result) { Result = Runner->PrepareNativeQuery(TransformCtx->NativeQuery, ctx); }
+        if (!Result) { Result = Runner->PrepareDirectQuery(ctx); }
         Promise = NewPromise();
         Result->Continue().Apply([promise = Promise](const TFuture<bool>& future) mutable {
             try {
@@ -827,7 +828,6 @@ public:
     void Rewind() override { Result.Reset(); }
 private:
     TIntrusivePtr<IKqpRunner> Runner;
-    TIntrusivePtr<TKqlTransformContext> TransformCtx;
     TIntrusivePtr<IKqpRunner::TAsyncQueryResult> Result;
     TPromise<void> Promise;
 };
@@ -1379,6 +1379,10 @@ private:
 
 class TKqpHost : public IKqpHost {
 public:
+    bool IsPreparingFromSnapshot() const override {
+        return TransformCtx && TransformCtx->GetSnapshotFrontend();
+    }
+
     bool HasTableBindings() const override {
         return SessionCtx->Tables().GetBindings() != nullptr;
     }
@@ -1817,10 +1821,107 @@ private:
         return result;
     }
 
+    bool CanPrepareFromSnapshot() const {
+        const auto& query = SessionCtx->Query();
+        const auto& user = SessionCtx->GetUserRequestContext();
+        return OptimizerInput.EnablePreCboCache && Config->GetEnableNewRBO() && Config->GetEnableNewRboPreCboSnapshot()
+            && query.PrepareOnly && !query.GenericPlanner
+            && IsIn({EKikimrQueryType::Query, EKikimrQueryType::Dml, EKikimrQueryType::Scan}, query.Type)
+            && !(user && (user->IsStreamingQuery || user->StreamingDisposition));
+    }
+
+    // Capture the same literal Configure! inputs for both frontends.
+    void CaptureSetting(const TExprNode& node) const {
+        auto& metadata = TransformCtx->SnapshotMetadata;
+        if (!metadata || !node.IsCallable("Configure!")) {
+            return;
+        }
+        if (node.ChildrenSize() < 2 || !node.Child(1)->IsCallable("DataSource")) {
+            metadata.reset();
+            return;
+        }
+        const auto& source = *node.Child(1);
+        if (!source.ChildrenSize() || !source.Head().IsAtom() ||
+            (source.Head().Content() != "kikimr" && source.Head().Content() != "config")) {
+            metadata.reset();
+            return;
+        }
+        auto& setting = *metadata->AddSettings();
+        for (const auto& atom : source.Children()) {
+            if (!atom->IsAtom()) {
+                metadata.reset();
+                return;
+            }
+            setting.AddSource(TString(atom->Content()));
+        }
+        for (ui32 i = 2; i < node.ChildrenSize(); ++i) {
+            if (!node.Child(i)->IsAtom()) {
+                metadata.reset();
+                return;
+            }
+            setting.AddArguments(TString(node.Child(i)->Content()));
+        }
+    }
+
+    // Keep the frontend that actually succeeded, including deferred native fallback.
+    void CaptureTranslation(const TCompileExprResult& result, TMaybe<TSqlVersion> version) const {
+        using TMetadata = NKikimrKqpRbo::TFrontendMetadata;
+        auto& metadata = TransformCtx->SnapshotMetadata;
+        metadata.reset();
+        if (!result.QueryExpr || result.NeedToSplit || !version || !CanPrepareFromSnapshot()) {
+            return;
+        }
+        metadata = std::make_shared<TMetadata>();
+        metadata->SetSourceFrontend(NativeFrontendActive ? TMetadata::NativeYql : TMetadata::LegacyYql);
+        metadata->SetSqlVersion(*version);
+        metadata->SetKeepInCache(result.KeepInCache);
+        if (result.CommandTagName) {
+            metadata->SetCommandTag(*result.CommandTagName);
+        }
+        if (NativeFrontendActive) {
+            return;
+        }
+        VisitExpr(result.QueryExpr, [&](const TExprNode::TPtr& node) {
+            if (node->IsCallable("EvaluateExpr") || node->IsCallable("EvaluateAtom") || node->IsCallable("EvaluateType")) {
+                metadata.reset();
+            }
+            return bool(metadata);
+        }, [&](const TExprNode::TPtr& node) {
+            CaptureSetting(*node);
+            return bool(metadata);
+        });
+    }
+
+    IAsyncQueryResultPtr TryPrepareSnapshot(const TKqpQueryRef& query, TExprContext& ctx) {
+        if (!OptimizerInput.PreCboGraph || !CanPrepareFromSnapshot()) {
+            return nullptr;
+        }
+        auto snapshot = std::make_shared<NKikimrKqpRbo::TPreCboSnapshot>();
+        if (!snapshot->ParseFromString(OptimizerInput.PreCboGraph->Serialized)) {
+            return nullptr;
+        }
+        TransformCtx->SnapshotInput = std::move(snapshot);
+        const auto* metadata = TransformCtx->GetSnapshotFrontend();
+        if (!metadata) {
+            // RewriteSelect can reuse the decoded graph after ordinary frontend preparation.
+            return nullptr;
+        }
+        TMaybe<TString> tag;
+        if (metadata->HasCommandTag()) {
+            tag = metadata->GetCommandTag();
+        }
+        return MakeIntrusive<TAsyncPrepareYqlResult>(ctx.NewWorld(TPositionHandle()), ctx, GetDirectFrontend(),
+            SessionCtx->QueryPtr(), query.Text, TMaybe<TSqlVersion>(metadata->GetSqlVersion()), TransformCtx,
+            metadata->GetKeepInCache(), tag, DataProvidersFinalizer);
+    }
+
     TCompileExprResult CompileYqlQuery(const TKqpQueryRef& query, bool isSql, TExprContext& ctx, TMaybe<TSqlVersion>& sqlVersion,
         TKqpTranslationSettingsBuilder& settingsBuilder) const
     {
         auto compileResult = CompileQuery(query, isSql, ctx, sqlVersion, settingsBuilder);
+        if (isSql && OptimizerInput.EnablePreCboCache) {
+            CaptureTranslation(compileResult, sqlVersion);
+        }
         if (!compileResult.QueryExpr || compileResult.NeedToSplit || NativeFrontendActive) {
             return compileResult;
         }
@@ -1937,6 +2038,9 @@ private:
         }
 
         TMaybe<TSqlVersion> sqlVersion;
+        if (auto restored = TryPrepareSnapshot(query, ctx)) {
+            return restored;
+        }
         TKqpTranslationSettingsBuilder settingsBuilder(SessionCtx->Query().Type, Cluster, query.Text, SessionCtx->Config().GetYqlBindingsMode(), GUCSettings);
         settingsBuilder.SetSqlAutoCommit(false)
             .SetFromConfig(SessionCtx->Config())
@@ -1946,7 +2050,7 @@ private:
             return nullptr;
         }
 
-        auto& yqlTransformer = NativeFrontendActive ? GetNativeFrontend()
+        auto& yqlTransformer = NativeFrontendActive ? GetDirectFrontend()
             : GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO());
         return MakeIntrusive<TAsyncPrepareYqlResult>(compileResult.QueryExpr.Get(), ctx, yqlTransformer, SessionCtx->QueryPtr(),
             query.Text, sqlVersion, TransformCtx, compileResult.KeepInCache, compileResult.CommandTagName, DataProvidersFinalizer);
@@ -2026,12 +2130,15 @@ private:
         auto sqlVersion = SetupQueryParameters(settings, queryType);
 
         if (!expr) {
+            SessionCtx->Query().GenericPlanner = settings.GenericPlanner;
+            if (auto restored = TryPrepareSnapshot(query, ctx)) {
+                return restored;
+            }
             TKqpTranslationSettingsBuilder settingsBuilder(SessionCtx->Query().Type, Cluster, query.Text, SessionCtx->Config().GetYqlBindingsMode(), GUCSettings);
             settingsBuilder.SetSqlAutoCommit(false)
                 .SetFromConfig(SessionCtx->Config())
                 .SetValidateViewStatement(!settings.IsInternalCall.GetOrElse(false))
                 .SetYqlSelect(GetYqlSelect(settings));
-            SessionCtx->Query().GenericPlanner = settings.GenericPlanner;
             auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder);
 
             if (compileResult.NeedToSplit) {
@@ -2043,8 +2150,8 @@ private:
                 if (auto& planner = SessionCtx->Query().GenericPlanner) {
                     planner->SetProgram(compileResult.QueryExpr);
                 }
-                auto& yqlTransformer = NativeFrontendActive ? GetNativeFrontend()
-            : GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO());
+                auto& yqlTransformer = NativeFrontendActive ? GetDirectFrontend()
+                    : GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO());
                 return MakeIntrusive<TAsyncPrepareYqlResult>(compileResult.QueryExpr.Get(), ctx, yqlTransformer, SessionCtx->QueryPtr(),
                     query.Text, sqlVersion, TransformCtx, compileResult.KeepInCache, compileResult.CommandTagName, DataProvidersFinalizer);
             }
@@ -2111,6 +2218,9 @@ private:
         SessionCtx->Query().PreparingQuery = std::make_unique<NKikimrKqp::TPreparedQuery>();
 
         TMaybe<TSqlVersion> sqlVersion = 1;
+        if (auto restored = TryPrepareSnapshot(query, ctx)) {
+            return restored;
+        }
         TKqpTranslationSettingsBuilder settingsBuilder(SessionCtx->Query().Type, Cluster, query.Text, SessionCtx->Config().GetYqlBindingsMode(), GUCSettings);
         settingsBuilder.SetSqlAutoCommit(false)
             .SetFromConfig(SessionCtx->Config())
@@ -2121,7 +2231,7 @@ private:
             return nullptr;
         }
 
-        auto& yqlTransformer = NativeFrontendActive ? GetNativeFrontend()
+        auto& yqlTransformer = NativeFrontendActive ? GetDirectFrontend()
             : GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO());
         return MakeIntrusive<TAsyncPrepareYqlResult>(compileResult.QueryExpr.Get(), ctx, yqlTransformer, SessionCtx->QueryPtr(),
             query.Text, sqlVersion, TransformCtx, compileResult.KeepInCache, compileResult.CommandTagName, DataProvidersFinalizer);
@@ -2742,15 +2852,17 @@ private:
     void SetupSession(EKikimrQueryType queryType, TCompileTrace::TPtr trace = {}) {
         if (TransformCtx) {
             TransformCtx->NativeQuery.reset();
+            TransformCtx->SnapshotInput.reset();
+            TransformCtx->SnapshotMetadata.reset();
             TransformCtx->FrontendKeepInCache.Clear();
             TransformCtx->FrontendCommandTag.Clear();
         }
         YqlTransformer.Destroy();
         YqlTransformerNewRBO.Destroy();
         DataQueryAstTransformer.Destroy();
-        NativeFrontendTransformer.Destroy();
-        NativeMetadataTransformer.Destroy();
-        NativePrepareTransformer.Destroy();
+        DirectFrontendTransformer.Destroy();
+        DirectMetadataTransformer.Destroy();
+        DirectPrepareTransformer.Destroy();
         LegacyCompile = {};
         NativeFrontendActive = false;
         LegacyFrontendRequested = false;
@@ -2817,7 +2929,8 @@ private:
                     }
                 }
                 YQL_CLOG(INFO, ProviderKqp) << "New YQL pragma configuration started";
-                if (!NNewYql::ApplyProviderPragmas(*NewParserAst, references.ProviderPragmas, ctx, *TypesCtx)) {
+                if (!NNewYql::ApplyProviderPragmas(*NewParserAst, references.ProviderPragmas, ctx, *TypesCtx,
+                        [this](const TExprNode& node) { CaptureSetting(node); })) {
                     return false;
                 }
                 // Native plans bypass RewriteSelect, where this setting
@@ -3076,28 +3189,115 @@ private:
         }
     }
 
-    IGraphTransformer& GetNativeFrontend() {
-        if (NativeFrontendTransformer) {
-            return *NativeFrontendTransformer;
+    bool RestoreFrontend(TExprContext& ctx) {
+        const auto& metadata = TransformCtx->SnapshotInput->GetFrontendMetadata();
+        using TMetadata = NKikimrKqpRbo::TFrontendMetadata;
+        if (metadata.GetSourceFrontend() == TMetadata::Unknown || !metadata.HasSqlVersion() || !metadata.HasKeepInCache() ||
+            metadata.DiscardResultsSize() != 1 || metadata.GetHasUncommittedChangesRead() ||
+            TransformCtx->SnapshotInput->RootsSize() != 1 || TransformCtx->SnapshotInput->GetRoots(0).GetWithEffects()) {
+            return false;
+        }
+        const auto pos = TPositionHandle();
+        for (const auto& setting : metadata.GetSettings()) {
+            if (setting.GetSource().empty() || (setting.GetSource(0) != "kikimr" && setting.GetSource(0) != "config")) {
+                return false;
+            }
+            const auto* provider = TypesCtx->DataSourceMap.FindPtr(setting.GetSource(0));
+            if (!provider) { return false; }
+            TExprNode::TListType source;
+            for (const auto& atom : setting.GetSource()) {
+                source.push_back(ctx.NewAtom(pos, atom));
+            }
+            TExprNode::TListType args = {ctx.NewWorld(pos), ctx.NewCallable(pos, "DataSource", std::move(source))};
+            for (const auto& atom : setting.GetArguments()) {
+                args.push_back(ctx.NewAtom(pos, atom));
+            }
+            auto input = ctx.NewCallable(pos, "Configure!", std::move(args));
+            TExprNode::TPtr output;
+            if ((*provider)->GetConfigurationTransformer().Transform(input, output, ctx) != IGraphTransformer::TStatus::Ok) {
+                return false;
+            }
+        }
+        if (metadata.GetSourceFrontend() == TMetadata::NativeYql) {
+            // Mirror the native type annotation setup after applying provider pragmas.
+            TypesCtx->DeriveColumnOrder = true;
+        }
+        auto& prepared = *SessionCtx->Query().PreparingQuery;
+        *prepared.MutableParameters() = metadata.GetParameters();
+        *prepared.MutableResults() = metadata.GetResults();
+        for (const auto& dependency : metadata.GetTables()) {
+            if (dependency.GetCluster() != Cluster || dependency.GetPath().empty() || !dependency.HasPathId() ||
+                !dependency.HasSchemaVersion() || !dependency.HasKind()) {
+                return false;
+            }
+            if (dependency.GetIndexImpl()) { continue; }
+            auto& table = SessionCtx->Tables().GetOrAddTable(Cluster, SessionCtx->GetDatabase(), dependency.GetPath());
+            if (dependency.GetRequireStats()) {
+                table.RequireStats();
+            }
+        }
+        return true;
+    }
+
+    bool ValidateSnapshotTables() const {
+        const auto& tables = SessionCtx->Tables().GetTables();
+        const auto& metadata = TransformCtx->SnapshotInput->GetFrontendMetadata();
+        for (const auto& dependency : metadata.GetTables()) {
+            const auto* table = tables.FindPtr(std::make_pair(Cluster, dependency.GetPath()));
+            if (!table || !table->Metadata || !table->DoesExist() || table->Metadata->Temporary ||
+                table->Metadata->PathId.ToString() != dependency.GetPathId() ||
+                table->Metadata->SchemaVersion != dependency.GetSchemaVersion() ||
+                static_cast<ui32>(table->Metadata->Kind) != dependency.GetKind()) {
+                return false;
+            }
+        }
+        for (const auto& op : metadata.GetTableOperations()) {
+            if (op.GetOperation() != static_cast<ui32>(TYdbOperation::Select) ||
+                !tables.contains(std::make_pair(Cluster, op.GetTable()))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    IGraphTransformer& GetDirectFrontend() {
+        if (DirectFrontendTransformer) {
+            return *DirectFrontendTransformer;
         }
         TCompileTraceScope trace(SessionCtx->Query().CompileTrace.Get(), TCompileTraceLevels::Step,
-            "Create native frontend pipeline");
-        NativeMetadataTransformer = CreateCompileTraceTransformer(
+            IsPreparingFromSnapshot() ? "Create snapshot pipeline" : "Create native frontend pipeline");
+        DirectMetadataTransformer = CreateCompileTraceTransformer(
             CreateKiSourceLoadTableMetadataTransformer(
                 CreateKqpGatewayProxy(Gateway, SessionCtx, ActorSystem), SessionCtx, *TypesCtx, ExternalSourceFactory, IsInternalCall),
-            [this] { return SessionCtx->Query().CompileTrace.Get(); }, TCompileTraceLevels::Phase, "Load native table metadata");
-        NativePrepareTransformer = new TPrepareNativeQueryTransformer(KqpRunner, TransformCtx);
-        NativeFrontendTransformer = new TNativeFrontendTransformer([this](TExprNode::TPtr& input, TExprContext& ctx)
+            [this] { return SessionCtx->Query().CompileTrace.Get(); }, TCompileTraceLevels::Phase,
+            IsPreparingFromSnapshot() ? "Load snapshot table metadata" : "Load native table metadata");
+        DirectPrepareTransformer = new TPrepareDirectQueryTransformer(KqpRunner);
+        DirectFrontendTransformer = new TDirectFrontendTransformer([this, loading = false](TExprNode::TPtr& input, TExprContext& ctx) mutable
             -> std::pair<IGraphTransformer*, bool> {
+            if (IsPreparingFromSnapshot()) {
+                TCompileTraceScope restoreTrace(SessionCtx->Query().CompileTrace.Get(), TCompileTraceLevels::Step,
+                    loading ? "Validate snapshot tables" : "Restore frontend metadata");
+                if (loading ? !ValidateSnapshotTables() : !RestoreFrontend(ctx)) {
+                    TransformCtx->CacheOutput.ShouldInvalidateInputGraph = true;
+                    ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "Invalid pre-CBO frontend metadata"));
+                    restoreTrace.SetSuccess(false);
+                    return {nullptr, false};
+                }
+                if (!loading) {
+                    loading = true;
+                    return {DirectMetadataTransformer.Get(), true};
+                }
+                return {DirectPrepareTransformer.Get(), false};
+            }
             TCompileTraceScope buildTrace(SessionCtx->Query().CompileTrace.Get(), TCompileTraceLevels::Phase, "Build native query");
             try {
                 if (!BuildNativeQuery(ctx)) {
                     buildTrace.SetSuccess(false);
                     return {nullptr, false};
                 }
-                return {NativePrepareTransformer.Get(), false};
+                return {DirectPrepareTransformer.Get(), false};
             } catch (const TNativeMetadataPending&) {
-                return {NativeMetadataTransformer.Get(), true};
+                return {DirectMetadataTransformer.Get(), true};
             } catch (const TNewYqlParserFallback& e) {
                 TraceNativeFallback(e);
                 YQL_CLOG(INFO, ProviderKqp) << "New YQL frontend fallback: " << e.what();
@@ -3114,7 +3314,7 @@ private:
                 return {&GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO()), false};
             }
         });
-        return *NativeFrontendTransformer;
+        return *DirectFrontendTransformer;
     }
 
     void SetupYqlTransformer(EKikimrQueryType queryType, TCompileTrace::TPtr trace = {}) {
@@ -3170,10 +3370,10 @@ private:
     std::unique_ptr<NNewYql::TResolvedNames> NewParserNames;
     mutable NNewYql::TAstTypeAnnotationSettings NewParserTypeSettings;
     std::unique_ptr<NNewYql::TAnnotatedAst> NewParserTypes;
-    TAutoPtr<IGraphTransformer> NativeFrontendTransformer;
-    TAutoPtr<IGraphTransformer> NativeMetadataTransformer;
+    TAutoPtr<IGraphTransformer> DirectFrontendTransformer;
+    TAutoPtr<IGraphTransformer> DirectMetadataTransformer;
     bool NewParserTablesCollected = false;
-    TAutoPtr<IGraphTransformer> NativePrepareTransformer;
+    TAutoPtr<IGraphTransformer> DirectPrepareTransformer;
     mutable bool NativeFrontendActive = false;
     mutable bool LegacyFrontendRequested = false;
     mutable std::function<TExprNode::TPtr(TExprContext&)> LegacyCompile;

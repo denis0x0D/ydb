@@ -739,7 +739,17 @@ private:
 
         if (EnableNewRBO && status != Ydb::StatusIds::SUCCESS) {
             // A legacy retry replaces the host. Keep RBO's rejection decision from this attempt.
-            InputGraphRejectedOnFailure = KqpHost->TakeOptimizerCacheOutput().ShouldInvalidateInputGraph;
+            InputGraphRejectedOnFailure |= KqpHost->TakeOptimizerCacheOutput().ShouldInvalidateInputGraph;
+            if (OptimizerInput.PreCboGraph && KqpHost->IsPreparingFromSnapshot() &&
+                (InputGraphRejectedOnFailure || status == Ydb::StatusIds::SCHEME_ERROR) &&
+                !IsCompileInterrupted(status) && status != Ydb::StatusIds::UNAVAILABLE) {
+                // There is no parsed input after direct restoration. Retry once with
+                // the original SQL, preserving the deadline and optimizer selection.
+                InputGraphRejectedOnFailure = true;
+                OptimizerInput.PreCboGraph.reset();
+                RestartCompilation(ctx);
+                return;
+            }
         }
 
         if (kqpResult.NeedToSplit) {
@@ -869,6 +879,10 @@ private:
             {"issues", issues},
             {"queryText", GetQueryTextForLog(QueryId.Text())});
 
+        RestartCompilation(ctx);
+    }
+
+    void RestartCompilation(const TActorContext& ctx) {
         // Explicitly drop a pointer to result, it holds pointer `TExprNode` allocated from `TExprContext` in KqpHost
         // and we want rebuild a KqpHost.
         AsyncCompileResult.Drop();
@@ -885,7 +899,8 @@ private:
 
     bool IsSuitableToFallbackToYqlOptimizer(Ydb::StatusIds::StatusCode status) {
         return EnableNewRBO && EnableFallbackToYqlOptimizer && status != Ydb::StatusIds::SUCCESS
-            && !(OptimizerInput.PreCboGraph && IsCompileInterrupted(status));
+            && !(OptimizerInput.PreCboGraph && (IsCompileInterrupted(status) ||
+                (status == Ydb::StatusIds::UNAVAILABLE && KqpHost->IsPreparingFromSnapshot())));
     }
 
     bool IsSuitableToReportSuccessOnNewRBO(Ydb::StatusIds::StatusCode status) {

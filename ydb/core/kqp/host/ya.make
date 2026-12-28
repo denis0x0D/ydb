@@ -26,6 +26,7 @@ PEERDIR(
     ydb/core/kqp/host/new_parser/rbo
     ydb/core/kqp/opt
     ydb/core/kqp/opt/cbo/solver
+    ydb/core/kqp/opt/rbo/protos
     ydb/core/kqp/provider
     ydb/core/kqp/query_compiler/remote_embedder
     ydb/core/kqp/query_data

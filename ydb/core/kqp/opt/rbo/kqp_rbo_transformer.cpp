@@ -264,6 +264,13 @@ void TKqpRewriteSelectTransformer::Rewind() {
 
 IGraphTransformer::TStatus TKqpNewRBOTransformer::DoTransform(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
     output = input;
+    // Direct preparation has no KQL input to rewrite. A rejected restore must
+    // restart preparation from SQL in a clean host.
+    if (TransformCtx && TransformCtx->SnapshotInput && TransformCtx->SnapshotInput->HasFrontendMetadata() &&
+        !TryRestoreSnapshot(ctx)) {
+        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "Failed to restore pre-CBO snapshot"));
+        return TStatus::Error;
+    }
     if (RestoredFromSnapshot) {
         return RequestStatisticsAndContinue(input, output, ctx);
     }
@@ -393,11 +400,13 @@ bool TKqpNewRBOTransformer::TryRestoreSnapshot(TExprContext& ctx) {
         return false;
     }
 
-    NKikimrKqpRbo::TPreCboSnapshot snapshot;
-    if (!snapshot.ParseFromString(*bytes)) {
+    NKikimrKqpRbo::TPreCboSnapshot decoded;
+    const auto* parsed = useCachedGraph ? TransformCtx->SnapshotInput.get() : nullptr;
+    if (!parsed && !decoded.ParseFromString(*bytes)) {
         YQL_CLOG(NOTICE, CoreDq) << "Ignoring a malformed pre-CBO snapshot";
         return false;
     }
+    const auto& snapshot = parsed ? *parsed : decoded;
     // The early stages rewrite reads and predicates, so the restored plan cannot list them again.
     if (IsSuitableToRequestStatistics() && !snapshot.HasColumnStatistics()) {
         YQL_CLOG(DEBUG, CoreDq) << "Pre-CBO snapshot has no column statistics request";
@@ -817,9 +826,17 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     // A compiled plan captures a pre-CBO snapshot; a restored plan replays what it captured.
     std::optional<NKikimrKqpRbo::TPreCboSnapshot> snapshot;
     const bool captureSnapshot = !RestoredFromSnapshot && KqpCtx.Config->GetEnableNewRboPreCboSnapshot();
-    // The native pipeline skips RewriteSelect, which restores cached graphs. Publish its physical plan.
-    if (captureSnapshot && !(TransformCtx->NativeQuery && KqpCtx.OptimizerInput.EnablePreCboCache)) {
+    if (TransformCtx && TransformCtx->SnapshotMetadata && (Roots.size() != 1 || Roots.front()->PlanProps.WithEffects)) {
+        TransformCtx->SnapshotMetadata.reset();
+    }
+    // Native queries bypass RewriteSelect. Only publish a graph if it can be
+    // restored independently of that pass.
+    if (captureSnapshot && (!TransformCtx->NativeQuery || !KqpCtx.OptimizerInput.EnablePreCboCache || TransformCtx->SnapshotMetadata)) {
         snapshot.emplace();
+        if (TransformCtx->SnapshotMetadata) {
+            snapshot->MutableFrontendMetadata()->Swap(TransformCtx->SnapshotMetadata.get());
+            TransformCtx->SnapshotMetadata.reset();
+        }
         if (IsSuitableToRequestStatistics()) {
             WriteColumnStatisticsRequest(*snapshot->MutableColumnStatistics());
         }

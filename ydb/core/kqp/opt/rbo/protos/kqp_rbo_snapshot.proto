@@ -1,6 +1,9 @@
 package NKikimrKqpRbo;
 option java_package = "ru.yandex.kikimr.proto";
 
+import "ydb/core/protos/kqp.proto";
+import "ydb/core/protos/kqp_physical.proto";
+
 // New RBO plan state before range and index selection (PreCboSnapshot).
 // The format lives only in the memory of one process: no compatibility between versions.
 
@@ -344,7 +347,46 @@ message TColumnStatisticsRequest {
     repeated TTableColumns SimpleColumn = 4;
 }
 
+// Shared by all roots. Presence indicates that preparation can resume before SQL parsing.
+message TFrontendMetadata {
+    enum ESourceFrontend {
+        Unknown = 0;
+        LegacyYql = 1;
+        NativeYql = 2;
+    }
+
+    message TTableDependency {
+        optional string Cluster = 1;
+        optional string Path = 2;
+        optional string PathId = 3;
+        optional uint64 SchemaVersion = 4;
+        optional uint32 Kind = 5;
+        optional bool RequireStats = 6;
+        // Loading the base table also registers its private index tables.
+        optional bool IndexImpl = 7;
+    }
+
+    // Literal Configure! inputs in application order.
+    message TSetting {
+        repeated string Source = 1;
+        repeated string Arguments = 2;
+    }
+
+    optional ESourceFrontend SourceFrontend = 1;
+    repeated TTableDependency Tables = 2;
+    repeated NKikimrKqp.TParameterDescription Parameters = 3;
+    repeated NKikimrKqp.TPreparedResult Results = 4;
+    repeated NKqpProto.TKqpTableOp TableOperations = 5;
+    repeated bool DiscardResults = 6;
+    optional bool HasUncommittedChangesRead = 7;
+    optional uint32 SqlVersion = 8;
+    optional string CommandTag = 9;
+    optional bool KeepInCache = 10;
+    repeated TSetting Settings = 11;
+}
+
 message TPreCboSnapshot {
     repeated TPlanRoot Roots = 1;
     optional TColumnStatisticsRequest ColumnStatistics = 2;
+    optional TFrontendMetadata FrontendMetadata = 3;
 }

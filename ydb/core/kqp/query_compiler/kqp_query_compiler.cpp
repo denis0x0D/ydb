@@ -48,6 +48,20 @@ using namespace NKikimr::NMiniKQL;
 using namespace NYql;
 using namespace NYql::NNodes;
 
+TQueryExecutionMetadata ExtractQueryExecutionMetadata(const TKiDataQueryBlocks& dataQueryBlocks, TExprContext& ctx) {
+    TQueryExecutionMetadata metadata;
+    for (const auto& block : dataQueryBlocks) {
+        metadata.HasUncommittedChangesRead |= TKiDataQueryBlockSettings::Parse(block).HasUncommittedChangesRead;
+        for (const auto& result : block.Results()) {
+            metadata.DiscardResults.push_back(result.Discard().Value() == "1");
+        }
+        for (auto& operation : TableOperationsToProto(block.Operations(), ctx)) {
+            metadata.TableOperations.push_back(std::move(operation));
+        }
+    }
+    return metadata;
+}
+
 namespace {
 
 TString WrapRemoteEmbedderProgram(TStringBuf bytecode, const TTypeEnvironment& env) {
@@ -793,22 +807,6 @@ public:
 
     ~TKqpQueryCompiler() {
         Alloc.Acquire();
-    }
-
-    bool CompilePhysicalQuery(const TKqpPhysicalQuery& query, const TKiDataQueryBlocks& dataQueryBlocks,
-        NKqpProto::TKqpPhyQuery& queryProto, TExprContext& ctx) final
-    {
-        TQueryExecutionMetadata metadata;
-        for (const auto& block : dataQueryBlocks) {
-            metadata.HasUncommittedChangesRead |= TKiDataQueryBlockSettings::Parse(block).HasUncommittedChangesRead;
-            for (const auto& result : block.Results()) {
-                metadata.DiscardResults.push_back(result.Discard().Value() == "1");
-            }
-            for (auto& operation : TableOperationsToProto(block.Operations(), ctx)) {
-                metadata.TableOperations.push_back(std::move(operation));
-            }
-        }
-        return CompilePhysicalQuery(query, metadata, queryProto, ctx);
     }
 
     bool CompilePhysicalQuery(const TKqpPhysicalQuery& query, const TQueryExecutionMetadata& metadata,

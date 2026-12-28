@@ -1,6 +1,7 @@
 #include "kqp_transform.h"
 
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/opt/rbo/protos/kqp_rbo_snapshot.pb.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 
 #include <yql/essentials/minikql/mkql_string_util.h>
@@ -19,6 +20,10 @@ TKqlTransformContext::TKqlTransformContext(const TIntrusivePtr<TKikimrConfigurat
     , Tables(tables)
 {}
 
+const NKikimrKqpRbo::TFrontendMetadata* TKqlTransformContext::GetSnapshotFrontend() const {
+    return SnapshotInput && SnapshotInput->HasFrontendMetadata() ? &SnapshotInput->GetFrontendMetadata() : nullptr;
+}
+
 void TKqlTransformContext::Reset() {
     ReplyTarget = {};
     QueryStats = {};
@@ -27,7 +32,7 @@ void TKqlTransformContext::Reset() {
     ExplainTransformerInput = nullptr;
     PlanJson.reset();
     PreCboSnapshot.reset();
-    DataQueryBlocks = Nothing();
+    Execution.reset();
     CacheOutput.Clear();
 }
 

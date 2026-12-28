@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/kqp/common/compile_cache/types.h>
+#include <ydb/core/kqp/common/kqp_query_metadata.h>
 #include <ydb/core/kqp/provider/yql_kikimr_expr_nodes.h>
 #include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/library/actors/core/actorid.h>
@@ -13,6 +14,13 @@
 #include <util/generic/ptr.h>
 
 #include <optional>
+
+namespace NKikimrKqpRbo {
+
+class TFrontendMetadata;
+class TPreCboSnapshot;
+
+} // namespace NKikimrKqpRbo
 
 namespace NYql {
 
@@ -51,14 +59,19 @@ struct TKqlTransformContext : TThrRefBase {
     TOptimizerCacheOutput CacheOutput;
     // Serialized NKikimrKqpRbo::TPreCboSnapshot captured by the new RBO, if the plan supports one.
     std::optional<TString> PreCboSnapshot;
-    TMaybe<NYql::NNodes::TKiDataQueryBlocks> DataQueryBlocks;
+    // A single physical compilation contract for legacy, native and restored plans.
+    std::optional<TQueryExecutionMetadata> Execution;
     std::shared_ptr<IRBOPlanObserver> RBOPlanObserver;
 
     // Frontend input survives runner output resets and owns its RBO roots.
     std::shared_ptr<TNativeQuery> NativeQuery;
+    // Owned by the current preparation. The cache only ever sees serialized bytes.
+    std::shared_ptr<NKikimrKqpRbo::TFrontendMetadata> SnapshotMetadata;
+    std::shared_ptr<const NKikimrKqpRbo::TPreCboSnapshot> SnapshotInput;
     TMaybe<bool> FrontendKeepInCache;
     TMaybe<TString> FrontendCommandTag;
 
+    const NKikimrKqpRbo::TFrontendMetadata* GetSnapshotFrontend() const;
     void Reset();
 };
 

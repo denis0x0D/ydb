@@ -9,6 +9,8 @@
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/opt/rbo/kqp_plan_observer.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_context.h>
+#include <ydb/core/kqp/opt/rbo/protos/kqp_rbo_snapshot.pb.h>
+#include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
 #include <ydb/core/kqp/ut/common/kqp_compile_cache_helpers.h>
 #include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
@@ -209,6 +211,30 @@ struct TPreCboFixture {
     TTestActorRuntimeBase::TEventObserverHolder Observer;
 };
 
+struct TFrontendObserver final : IRBOPlanObserver {
+    ui32 Selections = 0;
+    bool Native = false;
+    TString FallbackReason;
+
+    void OnFrontendSelected(bool native, TStringBuf reason) noexcept override {
+        ++Selections;
+        Native = native;
+        if (reason) {
+            FallbackReason = reason;
+        }
+    }
+    void OnPlanSerialized(const NKikimrKqpRbo::TPlanRoot&) noexcept override {}
+    void OnPlanSerializationFailed(TStringBuf) noexcept override {}
+};
+
+TKikimrSettings DirectSnapshotSettings(bool nativeParser) {
+    auto settings = MakeSettings(true, true, 100, {});
+    auto* config = settings.AppConfig.MutableTableServiceConfig();
+    config->SetEnableNewYqlParser(nativeParser);
+    config->SetEnableNewRboPreCboSnapshot(true);
+    return settings;
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
@@ -326,39 +352,221 @@ Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
 
 Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
-    Y_UNIT_TEST(NativeFrontendReusesPhysicalPlan) {
-        struct TFrontendObserver final : IRBOPlanObserver {
-            bool Native = false;
-            TString FallbackReason;
-
-            void OnFrontendSelected(bool native, TStringBuf reason) noexcept override {
-                Native = native;
-                if (reason) {
-                    FallbackReason = reason;
-                }
-            }
-            void OnPlanSerialized(const NKikimrKqpRbo::TPlanRoot&) noexcept override {}
-            void OnPlanSerializationFailed(TStringBuf) noexcept override {}
-        };
-
-        auto settings = MakeSettings(true, true, 100, {});
-        auto* config = settings.AppConfig.MutableTableServiceConfig();
-        config->SetEnableNewYqlParser(true);
-        config->SetEnableNewRboPreCboSnapshot(true);
-        TPreCboFixture f(settings, /*mockOptimizer=*/false);
+    Y_UNIT_TEST_TWIN(DirectSnapshotSkipsFrontend, NativeParser) {
+        TPreCboFixture f(DirectSnapshotSettings(NativeParser), /*mockOptimizer=*/false);
         const auto frontend = std::make_shared<TFrontendObserver>();
         f.PlanObserver = frontend;
 
-        f.Send();
+        using TMetadata = NKikimrKqpRbo::TFrontendMetadata;
+        const TString sql = "DECLARE $id AS Int64; SELECT id, name FROM `/Root/foo` WHERE id = $id;";
+        f.Send("root@builtin", nullptr, sql);
+        f.Hold();
+        auto* cold = f.Held->Get<TEvKqp::TEvCompileResponse>();
+        UNIT_ASSERT_C(cold->PreCboSnapshot, cold->CompileResult->Issues.ToString());
+        NKikimrKqpRbo::TPreCboSnapshot snapshot;
+        UNIT_ASSERT(snapshot.ParseFromString(*cold->PreCboSnapshot));
+        UNIT_ASSERT_C(snapshot.HasFrontendMetadata(), snapshot.ShortDebugString());
+        const auto& metadata = snapshot.GetFrontendMetadata();
+        UNIT_ASSERT(metadata.GetSourceFrontend() == (NativeParser ? TMetadata::NativeYql : TMetadata::LegacyYql));
+        UNIT_ASSERT_VALUES_EQUAL(metadata.TablesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(metadata.ParametersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(metadata.TableOperationsSize(), 1);
+        f.Release();
         const auto plan = f.Receive(false);
         UNIT_ASSERT(plan->UsedNewRbo);
-        UNIT_ASSERT_C(frontend->Native, frontend->FallbackReason);
-        f.Send();
-        UNIT_ASSERT_EQUAL(f.Receive(true), plan);
+        UNIT_ASSERT_C(frontend->Native == NativeParser, frontend->FallbackReason);
+        UNIT_ASSERT_VALUES_EQUAL(frontend->Selections, 1);
+
+        for (bool byUid : {false, true}) {
+            if (byUid) {
+                f.SendByUid(plan->Uid);
+            } else {
+                f.Send("root@builtin", nullptr, sql);
+            }
+            f.Hold();
+            const auto* warm = f.Held->Get<TEvKqp::TEvCompileResponse>();
+            UNIT_ASSERT_C(warm->CacheOutput.PreCboGraph, warm->CompileResult->Issues.ToString());
+            UNIT_ASSERT(!warm->PreCboSnapshot);
+            UNIT_ASSERT(!warm->CacheOutput.ShouldInvalidateInputGraph);
+            f.Release();
+            const auto restored = f.Receive(false);
+            UNIT_ASSERT_VALUES_EQUAL(restored->Uid, plan->Uid);
+            UNIT_ASSERT_VALUES_EQUAL(frontend->Selections, 1);
+            const auto& parameters = restored->PreparedQuery->GetParameters();
+            UNIT_ASSERT_VALUES_EQUAL(parameters.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(parameters[0].SerializeAsString(), metadata.GetParameters(0).SerializeAsString());
+            const auto& physical = restored->PreparedQuery->GetPhysicalQuery();
+            UNIT_ASSERT_VALUES_EQUAL(physical.TableOpsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(physical.GetTableOps(0).SerializeAsString(), metadata.GetTableOperations(0).SerializeAsString());
+        }
     }
 
-    Y_UNIT_TEST(RestoresPreparedGraphAfterMetadataFailure) {
+    Y_UNIT_TEST(DirectSnapshotRecordsFrontendAfterFallback) {
+        TPreCboFixture f(DirectSnapshotSettings(true), /*mockOptimizer=*/false);
+        const auto frontend = std::make_shared<TFrontendObserver>();
+        f.PlanObserver = frontend;
+        // A shared volatile scalar requires legacy lowering even with the native parser enabled.
+        f.Send("root@builtin", nullptr, "$x = RandomUuid(1); SELECT CAST($x AS Utf8) AS a, CAST($x AS Utf8) AS b;");
+        f.Hold();
+        const auto* cold = f.Held->Get<TEvKqp::TEvCompileResponse>();
+        UNIT_ASSERT_C(cold->PreCboSnapshot, cold->CompileResult->Issues.ToString());
+        NKikimrKqpRbo::TPreCboSnapshot snapshot;
+        UNIT_ASSERT(snapshot.ParseFromString(*cold->PreCboSnapshot));
+        UNIT_ASSERT(frontend->FallbackReason && !frontend->Native);
+        UNIT_ASSERT(snapshot.GetFrontendMetadata().GetSourceFrontend() == NKikimrKqpRbo::TFrontendMetadata::LegacyYql);
+        const auto selections = frontend->Selections;
+        f.Release();
+        const auto original = f.Receive(false);
+        f.SendByUid(original->Uid);
+        f.Hold();
+        UNIT_ASSERT(f.Held->Get<TEvKqp::TEvCompileResponse>()->CacheOutput.PreCboGraph);
+        f.Release();
+        UNIT_ASSERT(f.Receive(false)->UsedNewRbo);
+        UNIT_ASSERT_VALUES_EQUAL(frontend->Selections, selections);
+    }
+
+    Y_UNIT_TEST_TWIN(DirectSnapshotReloadsIndexes, NativeParser) {
+        TPreCboFixture f(DirectSnapshotSettings(NativeParser), /*mockOptimizer=*/false);
+        auto client = f.Kikimr.GetTableClient();
+        auto session = f.Runtime.WaitFuture(client.CreateSession()).GetSession();
+        AssertSuccessResult(f.Runtime.WaitFuture(session.ExecuteSchemeQuery(
+            "CREATE TABLE `/Root/indexed` (id Int64 NOT NULL, name String, "
+            "INDEX by_name GLOBAL ON (name), PRIMARY KEY (id));")));
+        f.Send("root@builtin", nullptr, "SELECT id FROM `/Root/indexed` VIEW by_name WHERE name = 'abc';");
+        f.Hold();
+        const auto* cold = f.Held->Get<TEvKqp::TEvCompileResponse>();
+        UNIT_ASSERT_C(cold->PreCboSnapshot, cold->CompileResult->Issues.ToString());
+        NKikimrKqpRbo::TPreCboSnapshot snapshot;
+        UNIT_ASSERT(snapshot.ParseFromString(*cold->PreCboSnapshot));
+        const auto& metadata = snapshot.GetFrontendMetadata();
+        UNIT_ASSERT_VALUES_EQUAL(metadata.TablesSize(), 2);
+        UNIT_ASSERT(metadata.GetTables(0).GetIndexImpl() != metadata.GetTables(1).GetIndexImpl());
+        f.Release();
+        const auto original = f.Receive(false);
+        f.SendByUid(original->Uid);
+        f.Hold();
+        const auto* warm = f.Held->Get<TEvKqp::TEvCompileResponse>();
+        UNIT_ASSERT_C(warm->CacheOutput.PreCboGraph, warm->CompileResult->Issues.ToString());
+        UNIT_ASSERT(!warm->CacheOutput.ShouldInvalidateInputGraph);
+        f.Release();
+        UNIT_ASSERT(f.Receive(false)->UsedNewRbo);
+    }
+
+    Y_UNIT_TEST_TWIN(DirectSnapshotReplaysSettings, NativeParser) {
+        TPreCboFixture f(DirectSnapshotSettings(NativeParser), /*mockOptimizer=*/false);
+        f.Send("root@builtin", nullptr,
+            "PRAGMA ydb.MaxTasksPerStage = '17'; "
+            "SELECT a.id, b.name FROM `/Root/foo` AS a JOIN `/Root/foo` AS b ON a.id = b.id;");
+        const auto plan = f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(plan->PreparedQuery->GetPhysicalQuery().GetMaxTasksPerStage(), 17);
+        f.SendByUid(plan->Uid);
+        f.Hold();
+        const auto* response = f.Held->Get<TEvKqp::TEvCompileResponse>();
+        UNIT_ASSERT_C(response->CacheOutput.PreCboGraph, response->CompileResult->Issues.ToString());
+        f.Release();
+        const auto restored = f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(restored->PreparedQuery->GetPhysicalQuery().GetMaxTasksPerStage(), 17);
+    }
+
+    Y_UNIT_TEST_TWIN(DirectSnapshotExecutesWithCurrentParameters, NativeParser) {
+        TPreCboFixture f(DirectSnapshotSettings(NativeParser), /*mockOptimizer=*/false);
+        auto client = f.Kikimr.GetTableClient();
+        auto session = f.Runtime.WaitFuture(client.CreateSession()).GetSession();
+        auto result = f.Runtime.WaitFuture(session.PrepareDataQuery("DECLARE $id AS Int64; SELECT $id AS value;"));
+        AssertSuccessResult(result);
+        auto prepared = result.GetQuery();
+        TKqpCounters counters(f.Runtime.GetAppData().Counters);
+        auto resumed = counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Resumed", true);
+        const auto before = resumed->Val();
+        for (i64 id : {21, 42}) {
+            auto params = client.GetParamsBuilder().AddParam("$id").Int64(id).Build().Build();
+            auto rows = f.Runtime.WaitFuture(prepared.Execute(NYdb::NTable::TTxControl::BeginTx().CommitTx(), params));
+            AssertSuccessResult(rows);
+            auto parser = rows.GetResultSetParser(0);
+            UNIT_ASSERT(parser.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser(0).GetInt64(), id);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(resumed->Val(), before + 2);
+    }
+
+    Y_UNIT_TEST(DirectSnapshotAcceptsGraphWithoutFrontendMetadata) {
+        TPreCboFixture f(DirectSnapshotSettings(false), /*mockOptimizer=*/false);
+        f.Send();
+        f.Hold();
+        auto& bytes = f.Held->Get<TEvKqp::TEvCompileResponse>()->PreCboSnapshot;
+        NKikimrKqpRbo::TPreCboSnapshot snapshot;
+        UNIT_ASSERT(bytes && snapshot.ParseFromString(*bytes) && snapshot.HasFrontendMetadata());
+        snapshot.ClearFrontendMetadata();
+        bytes = snapshot.SerializeAsString();
+        f.Release();
+        const auto original = f.Receive(false);
+        f.SendByUid(original->Uid);
+        f.Hold();
+        const auto* response = f.Held->Get<TEvKqp::TEvCompileResponse>();
+        UNIT_ASSERT_C(response->CacheOutput.PreCboGraph, response->CompileResult->Issues.ToString());
+        UNIT_ASSERT(!response->CacheOutput.ShouldInvalidateInputGraph);
+        f.Release();
+        const auto restored = f.Receive(false);
+        UNIT_ASSERT(restored->UsedNewRbo);
+        UNIT_ASSERT_VALUES_EQUAL(restored->PreparedQuery->GetPhysicalQuery().TableOpsSize(), 1);
+    }
+
+    Y_UNIT_TEST(DirectSnapshotRejectsMalformedRoot) {
+        TPreCboFixture f(DirectSnapshotSettings(false), /*mockOptimizer=*/false);
+        f.Send();
+        f.Hold();
+        auto& bytes = f.Held->Get<TEvKqp::TEvCompileResponse>()->PreCboSnapshot;
+        NKikimrKqpRbo::TPreCboSnapshot snapshot;
+        UNIT_ASSERT(bytes && snapshot.ParseFromString(*bytes) && snapshot.HasFrontendMetadata());
+        snapshot.MutableRoots(0)->SetBlockEngineMode(999);
+        bytes = snapshot.SerializeAsString();
+        f.Release();
+        const auto original = f.Receive(false);
+        f.SendByUid(original->Uid);
+        f.Hold();
+        const auto* response = f.Held->Get<TEvKqp::TEvCompileResponse>();
+        UNIT_ASSERT(response->CacheOutput.ShouldInvalidateInputGraph);
+        UNIT_ASSERT(response->PreCboSnapshot);
+        f.Release();
+        UNIT_ASSERT(f.Receive(false)->UsedNewRbo);
+    }
+
+    Y_UNIT_TEST_TWIN(DirectSnapshotChecksPrunedTable, NativeParser) {
+        TPreCboFixture f(DirectSnapshotSettings(NativeParser), /*mockOptimizer=*/false);
+        f.Send("root@builtin", nullptr, "SELECT * FROM `/Root/foo` LIMIT 0;");
+        const auto original = f.Receive(false);
+        auto client = f.Kikimr.GetTableClient();
+        auto session = f.Runtime.WaitFuture(client.CreateSession()).GetSession();
+        AssertSuccessResult(f.Runtime.WaitFuture(session.ExecuteSchemeQuery("ALTER TABLE `/Root/foo` ADD COLUMN extra Uint64;")));
+        f.SendByUid(original->Uid);
+        f.Hold();
+        const auto* response = f.Held->Get<TEvKqp::TEvCompileResponse>();
+        UNIT_ASSERT_C(response->CacheOutput.ShouldInvalidateInputGraph, response->CompileResult->Issues.ToString());
+        UNIT_ASSERT(response->PreCboSnapshot);
+        NKikimrKqpRbo::TPreCboSnapshot replacement;
+        UNIT_ASSERT(replacement.ParseFromString(*response->PreCboSnapshot));
+        UNIT_ASSERT(replacement.HasFrontendMetadata());
+        UNIT_ASSERT_VALUES_EQUAL(replacement.GetFrontendMetadata().TablesSize(), 1);
+        f.Release();
+        const auto recompiled = f.Receive(false);
+        UNIT_ASSERT(recompiled->UsedNewRbo);
+        const auto& physical = recompiled->PreparedQuery->GetPhysicalQuery();
+        UNIT_ASSERT_VALUES_EQUAL(physical.ResultBindingsSize(), 1);
+        const auto& columns = physical.GetResultBindings(0).GetResultSetMeta().columns();
+        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 3);
+        UNIT_ASSERT(AnyOf(columns, [](const auto& column) { return column.name() == "extra"; }));
+        f.SendByUid(recompiled->Uid);
+        f.Hold();
+        UNIT_ASSERT(f.Held->Get<TEvKqp::TEvCompileResponse>()->CacheOutput.PreCboGraph);
+        f.Release();
+        const auto warm = f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(warm->PreparedQuery->GetPhysicalQuery().GetResultBindings(0).GetResultSetMeta().SerializeAsString(),
+            physical.GetResultBindings(0).GetResultSetMeta().SerializeAsString());
+    }
+
+    Y_UNIT_TEST_TWIN(RestoresPreparedGraphAfterMetadataFailure, LegacyFallback) {
         auto settings = MakeSettings(true, true, 100, {});
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(LegacyFallback);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRboPreCboSnapshot(true);
         TPreCboFixture f(settings, /*mockOptimizer=*/false);
         TKqpCounters counters(f.Runtime.GetAppData().Counters);
